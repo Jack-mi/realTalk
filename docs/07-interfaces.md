@@ -9,13 +9,13 @@
 ## 1. 基础域、配置与错误模型（`@realtalk/core`）
 
 ```ts
-export type Lang = 'zh' | 'en';
-export type Channel = 'x' | 'newsletter' | 'xiaohongshu' | 'wechat';
-export type AgentRole = 'writer' | 'fast' | 'judge';
-export type ModelFamily = 'anthropic' | 'openai' | 'google' | 'deepseek' | 'qwen' | 'unknown';
+export type Lang = "zh" | "en";
+export type Channel = "x" | "newsletter" | "xiaohongshu" | "wechat";
+export type AgentRole = "writer" | "fast" | "judge";
+export type ModelFamily = "anthropic" | "openai" | "google" | "deepseek" | "qwen" | "unknown";
 
 export interface ProviderConfig {
-  type: 'anthropic' | 'openai' | 'google-gemini' | 'openai-compatible';
+  type: "anthropic" | "openai" | "google-gemini" | "openai-compatible";
   apiKeyEnv: string;
   baseUrl?: string;
 }
@@ -32,21 +32,21 @@ export interface RealTalkConfig {
   providers: Record<string, ProviderConfig>;
   roles: {
     writer: ModelBinding;
-    fast?: ModelBinding;   // optional; falls back to writer
-    judge?: ModelBinding;  // optional; falls back to writer with judgeSameFamily=true
+    fast?: ModelBinding; // optional; falls back to writer
+    judge?: ModelBinding; // optional; falls back to writer with judgeSameFamily=true
   };
   eval: {
     requireCrossFamilyJudge: boolean;
-    passThreshold: number;            // default: 0.50
-    lineupDistractors: number;        // default: 4
-    lineupShuffles: number;           // default: 3
+    passThreshold: number; // default: 0.50
+    lineupDistractors: number; // default: 4
+    lineupShuffles: number; // default: 3
     verbatimThresholdZhUnits: number; // default: 15
     verbatimThresholdEnWords: number; // default: 8
   };
   limits: {
-    maxInterviewRounds: number;       // default: 1
-    maxRewriteAttempts: number;       // default: 2
-    channelConcurrency: number;       // default: 2
+    maxInterviewRounds: number; // default: 1
+    maxRewriteAttempts: number; // default: 2
+    channelConcurrency: number; // default: 2
   };
   corpus?: {
     footerPatterns?: string[];
@@ -57,15 +57,15 @@ export interface RealTalkConfig {
 }
 
 export type ErrorCode =
-  | 'CONFIG_MISSING_PROVIDER'
-  | 'STYLE_NOT_FOUND'
-  | 'CORPUS_INSUFFICIENT'
-  | 'PROSE_GATE_REJECTED'
-  | 'SESSION_NOT_FOUND'
-  | 'INVALID_STATE'
-  | 'SSRF_BLOCKED'
-  | 'LLM_RATE_LIMITED'
-  | 'VALIDATION_ERROR';
+  | "CONFIG_MISSING_PROVIDER"
+  | "STYLE_NOT_FOUND"
+  | "CORPUS_INSUFFICIENT"
+  | "PROSE_GATE_REJECTED"
+  | "SESSION_NOT_FOUND"
+  | "INVALID_STATE"
+  | "SSRF_BLOCKED"
+  | "LLM_RATE_LIMITED"
+  | "VALIDATION_ERROR";
 
 export interface RealTalkErrorPayload {
   code: ErrorCode;
@@ -130,11 +130,11 @@ export interface MeasurementsBundle {
 }
 
 export interface VoiceDimensions {
-  formal_casual: number;          // 1 .. 10
-  technical_accessible: number;   // 1 .. 10
-  serious_playful: number;        // 1 .. 10
-  concise_elaborate: number;      // 1 .. 10
-  reserved_expressive: number;    // 1 .. 10
+  formal_casual: number; // 1 .. 10
+  technical_accessible: number; // 1 .. 10
+  serious_playful: number; // 1 .. 10
+  concise_elaborate: number; // 1 .. 10
+  reserved_expressive: number; // 1 .. 10
 }
 
 export interface StyleProfile {
@@ -165,7 +165,7 @@ export interface StyleProfile {
   provenance: {
     corpusDocs: number;
     heldOutDocs: number;
-    confidence: 'high' | 'medium' | 'low';
+    confidence: "high" | "medium" | "low";
     builtAt: string;
     extractorModel: string;
   };
@@ -177,7 +177,7 @@ export interface StyleProfile {
 ## 3. 语料清洗、检索、Anti-slop 与渠道（`@realtalk/core` & `@realtalk/engine`）
 
 ```ts
-export type ProseRejectReason = 'binary' | 'not-prose' | 'unsegmented' | 'too-short';
+export type ProseRejectReason = "binary" | "not-prose" | "unsegmented" | "too-short";
 
 export interface ProseVerdict {
   accepted: boolean;
@@ -190,10 +190,10 @@ export interface MaskedDocument {
 }
 
 export type SampleSource =
-  | { kind: 'file'; path: string; channel?: Channel }
-  | { kind: 'text'; title?: string; content: string; channel?: Channel }
-  | { kind: 'url'; url: string; channel?: Channel }
-  | { kind: 'rss'; feedUrl: string; limit?: number; channel?: Channel };
+  | { kind: "file"; path: string; channel?: Channel }
+  | { kind: "text"; title?: string; content: string; channel?: Channel }
+  | { kind: "url"; url: string; channel?: Channel }
+  | { kind: "rss"; feedUrl: string; limit?: number; channel?: Channel };
 
 export interface IngestReport {
   styleId: string;
@@ -216,29 +216,29 @@ export interface RetrievedExemplar {
 }
 
 export type AntiSlopFix =
-  | { type: 'delete' }
-  | { type: 'replace'; with: string[] }
-  | { type: 'punct'; strategy: 'emdash-to-comma-or-period' | 'cjk-fullwidth' | 'pangu-spacing' }
-  | { type: 'llm'; instruction: string };
+  | { type: "delete" }
+  | { type: "replace"; with: string[] }
+  | { type: "punct"; strategy: "emdash-to-comma-or-period" | "cjk-fullwidth" | "pangu-spacing" }
+  | { type: "llm"; instruction: string };
 
 export interface AntiSlopRule {
   id: string;
-  tier: 'global' | 'structure';
-  lang: Lang | 'any';
+  tier: "global" | "structure";
+  lang: Lang | "any";
   channels?: Channel[];
-  kind: 'word' | 'phrase' | 'regex' | 'structure';
+  kind: "word" | "phrase" | "regex" | "structure";
   pattern: string;
   flags?: string;
   maxPer1k?: number;
   maxPerDoc?: number;
   baselineCalibrated?: boolean;
-  severity: 'block' | 'warn';
+  severity: "block" | "warn";
   fix: AntiSlopFix;
 }
 
 export interface Finding {
   ruleId: string;
-  severity: 'block' | 'warn';
+  severity: "block" | "warn";
   message: string;
   matchedText: string;
   startOffset: number;
@@ -253,7 +253,7 @@ export interface ChannelSpec {
   maxTitleChars?: number;
   maxDigestChars?: number;
   maxBodyWeight?: number;
-  recommendedRange?: { min: number; max: number; unit: 'char' | 'word' };
+  recommendedRange?: { min: number; max: number; unit: "char" | "word" };
   splitThread: boolean;
   threadTargetRange?: [number, number];
   hashtagRange?: [number, number];
@@ -310,7 +310,7 @@ export interface AttachmentInput {
 
 export interface InterviewQuestion {
   id: string;
-  target: 'agent' | 'user';
+  target: "agent" | "user";
   text: string;
   suggestedAction?: string;
 }
@@ -345,7 +345,7 @@ export interface GenerateRequest {
   prompt: string;
   styleId: string;
   channels: Channel[];
-  mode: 'interactive' | 'instant';
+  mode: "interactive" | "instant";
   verify?: boolean;
   force?: boolean;
   attachments?: AttachmentInput[];
@@ -383,7 +383,7 @@ export interface QualityReport {
   slopHits: Finding[];
   verbatim: {
     maxNgram: number;
-    unit: 'char' | 'word';
+    unit: "char" | "word";
     threshold: number;
     flagged: boolean;
     matchedSource?: string;
@@ -408,12 +408,12 @@ export interface DraftOutput {
 
 export type GenerateResponse =
   | {
-      status: 'needs_input';
+      status: "needs_input";
       sessionId: string;
       questions: InterviewQuestion[];
     }
   | {
-      status: 'complete';
+      status: "complete";
       sessionId: string;
       drafts: DraftOutput[];
     };
@@ -460,7 +460,7 @@ export interface BlindLineupJudge {
     channel: Channel;
     excludeDocumentIds?: string[];
     shuffles?: number;
-  }): Promise<{ report?: QualityReport['lineup']; warnings: string[]; judgeSameFamily: boolean }>;
+  }): Promise<{ report?: QualityReport["lineup"]; warnings: string[]; judgeSameFamily: boolean }>;
 }
 
 export interface RetrievalService {

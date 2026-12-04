@@ -1,0 +1,623 @@
+import { z } from "zod";
+
+export type Lang = "zh" | "en";
+export const LangSchema = z.enum(["zh", "en"]);
+
+export type Channel = "x" | "newsletter" | "xiaohongshu" | "wechat";
+export const ChannelSchema = z.enum(["x", "newsletter", "xiaohongshu", "wechat"]);
+
+export type AgentRole = "writer" | "fast" | "judge";
+export const AgentRoleSchema = z.enum(["writer", "fast", "judge"]);
+
+export type ModelFamily = "anthropic" | "openai" | "google" | "deepseek" | "qwen" | "unknown";
+export const ModelFamilySchema = z.enum([
+  "anthropic",
+  "openai",
+  "google",
+  "deepseek",
+  "qwen",
+  "unknown",
+]);
+
+export interface ProviderConfig {
+  type: "anthropic" | "openai" | "google-gemini" | "openai-compatible";
+  apiKeyEnv: string;
+  baseUrl?: string;
+}
+
+export const ProviderConfigSchema = z.object({
+  type: z.enum(["anthropic", "openai", "google-gemini", "openai-compatible"]),
+  apiKeyEnv: z.string().min(1),
+  baseUrl: z.string().url().optional(),
+});
+
+export interface ModelBinding {
+  provider: string;
+  model: string;
+  family?: ModelFamily;
+  temperature?: number;
+}
+
+export const ModelBindingSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  family: ModelFamilySchema.optional(),
+  temperature: z.number().min(0).max(2).optional(),
+});
+
+export interface RealTalkConfig {
+  dataDir: string;
+  providers: Record<string, ProviderConfig>;
+  roles: {
+    writer: ModelBinding;
+    fast?: ModelBinding;
+    judge?: ModelBinding;
+  };
+  eval: {
+    requireCrossFamilyJudge: boolean;
+    passThreshold: number;
+    lineupDistractors: number;
+    lineupShuffles: number;
+    verbatimThresholdZhUnits: number;
+    verbatimThresholdEnWords: number;
+  };
+  limits: {
+    maxInterviewRounds: number;
+    maxRewriteAttempts: number;
+    channelConcurrency: number;
+  };
+  corpus?: {
+    footerPatterns?: string[];
+  };
+  antislop?: {
+    whitelistTerms?: string[];
+  };
+}
+
+export const RealTalkConfigSchema = z.object({
+  dataDir: z.string().min(1).default("~/.realtalk"),
+  providers: z.record(z.string(), ProviderConfigSchema).default({}),
+  roles: z.object({
+    writer: ModelBindingSchema,
+    fast: ModelBindingSchema.optional(),
+    judge: ModelBindingSchema.optional(),
+  }),
+  eval: z
+    .object({
+      requireCrossFamilyJudge: z.boolean().default(true),
+      passThreshold: z.number().min(0).max(1).default(0.5),
+      lineupDistractors: z.number().int().min(2).max(10).default(4),
+      lineupShuffles: z.number().int().min(1).max(10).default(3),
+      verbatimThresholdZhUnits: z.number().int().min(5).default(15),
+      verbatimThresholdEnWords: z.number().int().min(3).default(8),
+    })
+    .default({
+      requireCrossFamilyJudge: true,
+      passThreshold: 0.5,
+      lineupDistractors: 4,
+      lineupShuffles: 3,
+      verbatimThresholdZhUnits: 15,
+      verbatimThresholdEnWords: 8,
+    }),
+  limits: z
+    .object({
+      maxInterviewRounds: z.number().int().min(0).max(5).default(1),
+      maxRewriteAttempts: z.number().int().min(1).max(5).default(2),
+      channelConcurrency: z.number().int().min(1).max(8).default(2),
+    })
+    .default({
+      maxInterviewRounds: 1,
+      maxRewriteAttempts: 2,
+      channelConcurrency: 2,
+    }),
+  corpus: z
+    .object({
+      footerPatterns: z.array(z.string()).optional(),
+    })
+    .optional(),
+  antislop: z
+    .object({
+      whitelistTerms: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+
+export type ErrorCode =
+  | "CONFIG_MISSING_PROVIDER"
+  | "STYLE_NOT_FOUND"
+  | "CORPUS_INSUFFICIENT"
+  | "PROSE_GATE_REJECTED"
+  | "SESSION_NOT_FOUND"
+  | "INVALID_STATE"
+  | "SSRF_BLOCKED"
+  | "LLM_RATE_LIMITED"
+  | "VALIDATION_ERROR";
+
+export interface RealTalkErrorPayload {
+  code: ErrorCode;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export class RealTalkError extends Error {
+  readonly code: ErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: ErrorCode, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "RealTalkError";
+    this.code = code;
+    this.details = details;
+  }
+
+  toPayload(): RealTalkErrorPayload {
+    return this.details
+      ? { code: this.code, message: this.message, details: this.details }
+      : { code: this.code, message: this.message };
+  }
+}
+
+export interface StatValue {
+  mean: number;
+  stdev: number;
+}
+
+export interface SentenceStats extends StatValue {
+  p50: number;
+  p90: number;
+}
+
+export const StatValueSchema = z.object({
+  mean: z.number(),
+  stdev: z.number(),
+});
+
+export const SentenceStatsSchema = StatValueSchema.extend({
+  p50: z.number(),
+  p90: z.number(),
+});
+
+export interface ZhMeasurements {
+  docCount: number;
+  totalUnits: number;
+  sentenceLenUnits: SentenceStats;
+  paragraphLenSentences: StatValue & { oneSentenceParaRate: number };
+  punctPer1kUnits: Record<string, StatValue>;
+  cjkPunctPurity: StatValue;
+  panguSpacingRate: StatValue;
+  modalParticlesPer1k: StatValue;
+  colloquialConnectorsPer1k: StatValue;
+  questionRate: StatValue;
+  exclamationRate: StatValue;
+  pronounRates: { firstPerson: StatValue; secondPerson: StatValue };
+  englishMixPer100Units: StatValue;
+  emojiPer1kUnits: StatValue;
+}
+
+export interface EnMeasurements {
+  docCount: number;
+  totalWords: number;
+  sentenceLenWords: SentenceStats;
+  paragraphLenSentences: StatValue & { oneSentenceParaRate: number };
+  punctPer1kWords: Record<string, StatValue>;
+  contractionRate: StatValue;
+  questionRate: StatValue;
+  exclamationRate: StatValue;
+  pronounRates: { firstPerson: StatValue; secondPerson: StatValue; thirdPerson: StatValue };
+  emojiPer1kWords: StatValue;
+}
+
+export interface MeasurementsBundle {
+  zh?: ZhMeasurements;
+  en?: EnMeasurements;
+  candidates: {
+    signaturePhrases: { text: string; lang: Lang; docFreq: number }[];
+    openers: string[];
+    closers: string[];
+  };
+}
+
+export interface VoiceDimensions {
+  formal_casual: number;
+  technical_accessible: number;
+  serious_playful: number;
+  concise_elaborate: number;
+  reserved_expressive: number;
+}
+
+export const VoiceDimensionsSchema = z.object({
+  formal_casual: z.number().min(1).max(10),
+  technical_accessible: z.number().min(1).max(10),
+  serious_playful: z.number().min(1).max(10),
+  concise_elaborate: z.number().min(1).max(10),
+  reserved_expressive: z.number().min(1).max(10),
+});
+
+export interface StyleProfile {
+  id: string;
+  version: number;
+  author: {
+    name: string;
+    isSelf: boolean;
+  };
+  languages: Lang[];
+  measurements: {
+    zh?: ZhMeasurements;
+    en?: EnMeasurements;
+  };
+  voice: VoiceDimensions;
+  lexicon: {
+    signature: string[];
+    preferred: string[];
+    avoid: string[];
+  };
+  templates: {
+    hooks: string[];
+    transitions: string[];
+    closers: string[];
+    argumentMoves: string[];
+  };
+  styleGuideMarkdown: string;
+  provenance: {
+    corpusDocs: number;
+    heldOutDocs: number;
+    confidence: "high" | "medium" | "low";
+    builtAt: string;
+    extractorModel: string;
+  };
+}
+
+export type ProseRejectReason = "binary" | "not-prose" | "unsegmented" | "too-short";
+
+export interface ProseVerdict {
+  accepted: boolean;
+  reason?: ProseRejectReason;
+}
+
+export interface MaskedDocument {
+  proseText: string;
+  placeholders: Record<string, string>;
+}
+
+export type SampleSource =
+  | { kind: "file"; path: string; channel?: Channel }
+  | { kind: "text"; title?: string; content: string; channel?: Channel }
+  | { kind: "url"; url: string; channel?: Channel }
+  | { kind: "rss"; feedUrl: string; limit?: number; channel?: Channel };
+
+export interface IngestReport {
+  styleId: string;
+  added: number;
+  heldOutCount: number;
+  skippedDuplicates: number;
+  skippedUnreadable: number;
+  skippedReasons: Partial<Record<ProseRejectReason, number>>;
+}
+
+export interface RetrievedExemplar {
+  chunkId: string;
+  documentId: string;
+  sourceLabel: string;
+  channel?: Channel;
+  lang: Lang;
+  text: string;
+  score: number;
+  fallbackChannel: boolean;
+}
+
+export type AntiSlopFix =
+  | { type: "delete" }
+  | { type: "replace"; with: string[] }
+  | { type: "punct"; strategy: "emdash-to-comma-or-period" | "cjk-fullwidth" | "pangu-spacing" }
+  | { type: "llm"; instruction: string };
+
+export interface AntiSlopRule {
+  id: string;
+  tier: "global" | "structure";
+  lang: Lang | "any";
+  channels?: Channel[];
+  kind: "word" | "phrase" | "regex" | "structure";
+  pattern: string;
+  flags?: string;
+  maxPer1k?: number;
+  maxPerDoc?: number;
+  baselineCalibrated?: boolean;
+  severity: "block" | "warn";
+  fix: AntiSlopFix;
+}
+
+export interface Finding {
+  ruleId: string;
+  severity: "block" | "warn";
+  message: string;
+  matchedText: string;
+  startOffset: number;
+  endOffset: number;
+  autoFixable: boolean;
+  fix: AntiSlopFix;
+}
+
+export interface ChannelSpec {
+  channel: Channel;
+  allowMarkdown: boolean;
+  maxTitleChars?: number;
+  maxDigestChars?: number;
+  maxBodyWeight?: number;
+  recommendedRange?: { min: number; max: number; unit: "char" | "word" };
+  splitThread: boolean;
+  threadTargetRange?: [number, number];
+  hashtagRange?: [number, number];
+  maxBoldSentenceRate?: number;
+  systemNotes: string;
+}
+
+export interface FormattedChannelDraft {
+  channel: Channel;
+  rawText: string;
+  titleOptions?: string[];
+  subtitleOrDigest?: string;
+  tweets?: string[];
+  warnings: string[];
+}
+
+export interface TokenUsage {
+  input: number;
+  output: number;
+}
+
+export interface LlmGenerateParams<T> {
+  role: AgentRole;
+  system: string;
+  prompt: string;
+  schema?: { parse(raw: unknown): T };
+  temperature?: number;
+}
+
+export interface LlmResult<T> {
+  data: T;
+  text: string;
+  model: string;
+  family: ModelFamily;
+  usage: TokenUsage;
+}
+
+export interface LlmClient {
+  generateText(params: LlmGenerateParams<string>): Promise<LlmResult<string>>;
+  generateObject<T>(params: LlmGenerateParams<T>): Promise<LlmResult<T>>;
+}
+
+export interface BlindLineupJudge {
+  evaluate(params: {
+    draftText: string;
+    styleId: string;
+    lang: Lang;
+    channel: Channel;
+    excludeDocumentIds?: string[];
+    shuffles?: number;
+  }): Promise<{ report?: QualityReport["lineup"]; warnings: string[]; judgeSameFamily: boolean }>;
+}
+
+export interface RetrievalService {
+  search(params: {
+    styleId: string;
+    query: string;
+    lang: Lang;
+    channel?: Channel;
+    limit?: number;
+    maxTokenBudget?: number;
+  }): Promise<RetrievedExemplar[]>;
+}
+
+export interface AttachmentInput {
+  name: string;
+  mimeType: string;
+  content: string;
+}
+
+export interface InterviewQuestion {
+  id: string;
+  target: "agent" | "user";
+  text: string;
+  suggestedAction?: string;
+}
+
+export const InterviewQuestionSchema = z.object({
+  id: z.string().min(1),
+  target: z.enum(["agent", "user"]),
+  text: z.string().min(1),
+  suggestedAction: z.string().optional(),
+});
+
+export interface InterviewAnswer {
+  questionId: string;
+  answer: string;
+}
+
+export const InterviewAnswerSchema = z.object({
+  questionId: z.string().min(1),
+  answer: z.string(),
+});
+
+export interface MasterBrief {
+  thesis: string;
+  targetAudience: string;
+  keyEvidence: string[];
+  stance: string;
+  constraints: string[];
+}
+
+export const MasterBriefSchema = z.object({
+  thesis: z.string().min(1),
+  targetAudience: z.string().min(1),
+  keyEvidence: z.array(z.string()).default([]),
+  stance: z.string().min(1),
+  constraints: z.array(z.string()).default([]),
+});
+
+export interface AgentWriterInput {
+  brief: MasterBrief;
+  profile: StyleProfile;
+  exemplars: RetrievedExemplar[];
+  channelSpec: ChannelSpec;
+  retryFeedback?: string[];
+}
+
+export interface AgentCriticOutput {
+  issues: string[];
+  revisedDraft: string;
+}
+
+export const AgentCriticOutputSchema = z.object({
+  issues: z.array(z.string()),
+  revisedDraft: z.string().min(1),
+});
+
+export interface GenerateRequest {
+  prompt: string;
+  styleId: string;
+  channels: Channel[];
+  mode: "interactive" | "instant";
+  verify?: boolean;
+  force?: boolean;
+  attachments?: AttachmentInput[];
+  sessionId?: string;
+}
+
+export const GenerateRequestSchema = z.object({
+  prompt: z.string().min(1),
+  styleId: z.string().min(1),
+  channels: z.array(ChannelSchema).min(1),
+  mode: z.enum(["interactive", "instant"]).default("instant"),
+  verify: z.boolean().optional(),
+  force: z.boolean().optional(),
+  attachments: z
+    .array(
+      z.object({
+        name: z.string(),
+        mimeType: z.string(),
+        content: z.string(),
+      }),
+    )
+    .optional(),
+  sessionId: z.string().optional(),
+});
+
+export interface SessionRespondRequest {
+  sessionId: string;
+  answers: InterviewAnswer[];
+  force?: boolean;
+}
+
+export const SessionRespondRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  answers: z.array(InterviewAnswerSchema),
+  force: z.boolean().optional(),
+});
+
+export interface PersonalizeRequest {
+  text: string;
+  styleId: string;
+  channel: Channel;
+  verify?: boolean;
+}
+
+export const PersonalizeRequestSchema = z.object({
+  text: z.string().min(1),
+  styleId: z.string().min(1),
+  channel: ChannelSchema,
+  verify: z.boolean().optional(),
+});
+
+export interface HumanizeRequest {
+  text: string;
+  lang?: Lang;
+  channel?: Channel;
+  styleId?: string;
+}
+
+export const HumanizeRequestSchema = z.object({
+  text: z.string().min(1),
+  lang: LangSchema.optional(),
+  channel: ChannelSchema.optional(),
+  styleId: z.string().optional(),
+});
+
+export interface QualityReport {
+  lineup?: {
+    foolScore: number;
+    nDistractors: number;
+    shuffles: number;
+    caughtReasons: string[];
+  };
+  stylometricDistance: number;
+  slopHits: Finding[];
+  verbatim: {
+    maxNgram: number;
+    unit: "char" | "word";
+    threshold: number;
+    flagged: boolean;
+    matchedSource?: string;
+  };
+  fidelity?: {
+    passed: boolean;
+    missingFacts: string[];
+    addedHallucinations: string[];
+  };
+  warnings: string[];
+  judgeSameFamily: boolean;
+}
+
+export interface DraftOutput {
+  id: string;
+  channel: Channel;
+  attempt: number;
+  formatted: FormattedChannelDraft;
+  report: QualityReport;
+  tokenUsage: TokenUsage;
+}
+
+export type GenerateResponse =
+  | {
+      status: "needs_input";
+      sessionId: string;
+      questions: InterviewQuestion[];
+    }
+  | {
+      status: "complete";
+      sessionId: string;
+      drafts: DraftOutput[];
+    };
+
+export interface PersonalizeResponse {
+  draftId: string;
+  rewritten: FormattedChannelDraft;
+  deviations: string[];
+  report: QualityReport;
+}
+
+export interface HumanizeResponse {
+  cleaned: FormattedChannelDraft;
+  appliedFixesCount: number;
+  remainingFindings: Finding[];
+}
+
+export interface EvalDatasetItem {
+  id: string;
+  sourceDocumentId: string;
+  lang: Lang;
+  channel: Channel;
+  brief: MasterBrief;
+  realText: string;
+}
+
+export interface EvalRunReport {
+  runId: string;
+  datasetId: string;
+  modelId: string;
+  baselineAvgFoolScore?: number;
+  realTalkAvgFoolScore: number;
+  avgSlopPer1k: number;
+  avgStylometricDistance: number;
+  verbatimFlaggedCount: number;
+  fidelityPassRate?: number;
+}

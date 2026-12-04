@@ -8,10 +8,8 @@
 
 ```mermaid
 flowchart TB
-  subgraph L4["L4 Agent-Native 暴露层 (apps/*)"]
-    CLI["CLI: rt (commander)"]
-    MCP["MCP Server (stdio / M5 Streamable HTTP)"]
-    REST["REST /api/v1 (Hono, M5)"]
+  subgraph L4["L4 Agent-Native 暴露层 (apps/cli)"]
+    CLI["CLI: rt (commander, --json / stdin)"]
   end
 
   subgraph L2["L2 多 Agent 协作层 (engine/agents)"]
@@ -42,23 +40,21 @@ flowchart TB
 
 ## 2. 精简 Monorepo 包结构（严控零循环依赖）
 
-为了兼顾「逻辑四层清晰」与「4 周单人 MVP 敏捷交付」，物理工程只拆为 **2 个核心包 + 2 个应用**（M4/M5 再按需拆出独立扩展包）：
+为了兼顾「逻辑四层清晰」与「4 周单人 MVP 敏捷交付」，物理工程只拆为 **2 个核心包 + 1 个 CLI 应用**（MCP 与 REST API 当前均已挂起，除非明确要求否则不引入）：
 
 ```mermaid
 flowchart LR
   core["@realtalk/core<br/>(Types, Zod, Config, Text, Stylometry, AntiSlop, Channels)"] --> engine["@realtalk/engine<br/>(Store, Corpus, Retrieval, LLM, Profile, Eval/Judge, Agents)"]
   engine --> cli["apps/cli (rt)"]
-  engine --> mcp["apps/mcp (MCP Server)"]
 ```
 
 ### 包与内部模块边界
 
-| 物理包 | 内部模块划分 | 职责边界 |
-| :--- | :--- | :--- |
-| **`packages/core`**<br/>*(纯计算、零 DB/LLM I/O)* | `schema/`、`config/`、`text/`、`stylometry/`、`antislop/`、`channels/` | • 所有 Zod Schema、TS 接口、`RealTalkConfig`、`RealTalkError`<br>• 语言检测、`Intl.Segmenter` 分词分句、保护区遮罩/还原、逐字重叠<br>• 中英双语确定性特征与 z-score 距离计算<br>• 三层 Anti-slop 规则扫描与确定性修复<br>• `x` (`twitter-text`)、`newsletter`、`xiaohongshu`、`wechat` 规格与格式化 |
-| **`packages/engine`**<br/>*(单向内部 DAG)* | `store/` → `corpus/` / `retrieval/` → `llm/` → `profile/` → `eval/` → `agents/` | • `store/`：`better-sqlite3` + `drizzle-orm` + FTS5（`external` 原生模块配置）<br>• `corpus/`：入库解析、Prose Gate、SimHash 聚类、20% 留出切分<br>• `retrieval/`：预分词 FTS5 BM25 召回（强制 `is_held_out = 0`）<br>• `llm/`：薄 Provider 封装 + Mock 适配器 + Token 统计（预留 Ax 接口）<br>• `profile/`：`ProfileSynthesizer` 单轮合成与版本存储<br>• `eval/`：`BlindLineupJudge`、`FidelityChecker`、`BriefExtractor`、回译评估跑分<br>• `agents/`：`Interviewer`、`Writer`、`VoiceRewriter`、`EditorialCritic`、`TopEditor` 与状态机编排（可单向调用 `eval/` 的 `Judge` 与 `FidelityChecker`，**彻底无环**） |
-| **`apps/cli`** | `commands/` | `rt` 命令行入口（支持 `--json` 机器输出与人类可读输出） |
-| **`apps/mcp`** | `tools/`、`server.ts` | `@modelcontextprotocol/sdk` stdio 服务，暴露精简核心 MCP 工具 |
+| 物理包                                            | 内部模块划分                                                                    | 职责边界                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| :------------------------------------------------ | :------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`packages/core`**<br/>_(纯计算、零 DB/LLM I/O)_ | `schema/`、`config/`、`text/`、`stylometry/`、`antislop/`、`channels/`          | • 所有 Zod Schema、TS 接口、`RealTalkConfig`、`RealTalkError`<br>• 语言检测、`Intl.Segmenter` 分词分句、保护区遮罩/还原、逐字重叠<br>• 中英双语确定性特征与 z-score 距离计算<br>• 三层 Anti-slop 规则扫描与确定性修复<br>• `x` (`twitter-text`)、`newsletter`、`xiaohongshu`、`wechat` 规格与格式化                                                                                                                                                                                                                                                                                                                |
+| **`packages/engine`**<br/>_(单向内部 DAG)_        | `store/` → `corpus/` / `retrieval/` → `llm/` → `profile/` → `eval/` → `agents/` | • `store/`：`better-sqlite3` + `drizzle-orm` + FTS5（`external` 原生模块配置）<br>• `corpus/`：入库解析、Prose Gate、SimHash 聚类、20% 留出切分<br>• `retrieval/`：预分词 FTS5 BM25 召回（强制 `is_held_out = 0`）<br>• `llm/`：薄 Provider 封装 + Mock 适配器 + Token 统计（预留 Ax 接口）<br>• `profile/`：`ProfileSynthesizer` 单轮合成与版本存储<br>• `eval/`：`BlindLineupJudge`、`FidelityChecker`、`BriefExtractor`、回译评估跑分<br>• `agents/`：`Interviewer`、`Writer`、`VoiceRewriter`、`EditorialCritic`、`TopEditor` 与状态机编排（可单向调用 `eval/` 的 `Judge` 与 `FidelityChecker`，**彻底无环**） |
+| **`apps/cli`**                                    | `commands/`                                                                     | `rt` 命令行入口（支持 `--json` 机器输出、`stdin` 管道与人类可读输出）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 > **关键设计**：把 `eval/` 放在 `engine` 内部 `agents/` 的上游依赖层（`store → retrieval/llm/profile → eval → agents`），使 `agents` 可以干净地按需调用 `--verify` 在线盲测和 `FidelityChecker`，彻底消除之前 `agents <-> eval` 的循环依赖。
 
@@ -190,7 +186,7 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 
 ## 4. 配置体系与跨家族 Model-Family 路由
 
-配置加载优先级（高覆盖低）：CLI Flag / MCP 入参 → 环境变量（`REALTALK_HOME`、`REALTALK_CONFIG`、各家 API Key Env）→ `./realtalk.config.json` → `~/.realtalk/config.json`。
+配置加载优先级（高覆盖低）：CLI Flag → 环境变量（`REALTALK_HOME`、`REALTALK_CONFIG`、各家 API Key Env）→ `./realtalk.config.json` → `~/.realtalk/config.json`。
 
 ### 精简 3 角色路由（降低首次配置门槛）
 
@@ -201,16 +197,16 @@ MVP 收敛为 **3 个配置角色**（未配置 `fast` / `judge` 时按规则回
   "dataDir": "~/.realtalk",
   "providers": {
     "anthropic": { "type": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY" },
-    "google":    { "type": "google-gemini", "apiKeyEnv": "GOOGLE_API_KEY" }
+    "google": { "type": "google-gemini", "apiKeyEnv": "GOOGLE_API_KEY" }
   },
   "roles": {
     "writer": { "provider": "anthropic", "model": "claude-sonnet-4-5" },
-    "fast":   { "provider": "anthropic", "model": "claude-haiku-4-5" },
-    "judge":  { "provider": "google",    "model": "gemini-2.5-pro" }
+    "fast": { "provider": "anthropic", "model": "claude-haiku-4-5" },
+    "judge": { "provider": "google", "model": "gemini-2.5-pro" }
   },
   "eval": {
     "requireCrossFamilyJudge": true,
-    "passThreshold": 0.50,
+    "passThreshold": 0.5,
     "lineupDistractors": 4,
     "lineupShuffles": 3,
     "verbatimThresholdZhUnits": 15,
@@ -227,5 +223,6 @@ MVP 收敛为 **3 个配置角色**（未配置 `fast` / `judge` 时按规则回
 ### 按模型 ID 识别家族（防止 OpenRouter/聚合网关绕过检查）
 
 仅比较 `judge.provider === writer.provider` 会在使用 OpenRouter / LiteLLM 时失效。`core` 内置规范化模型家族推断（`ModelBinding.family` 可显式覆盖，否则按 `model` 前缀/子串匹配：`claude-*` → `anthropic`，`gpt-*|o1|o3|o4` → `openai`，`gemini-*` → `google`，`deepseek-*` → `deepseek`，`qwen-*` → `qwen`）：
+
 - 严格校检 **`family(judge) !== family(writer) && family(judge) !== family(fast)`**；
 - 若用户只配置了单一模型家族，配置校验打印显著警告并将 `QualityReport.judgeSameFamily` 标为 `true`（`requireCrossFamilyJudge` 仅在 `eval` 严格模式下报错提醒）。

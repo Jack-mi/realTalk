@@ -29,9 +29,10 @@ M4 是从“能用的模仿工具”进化到“越用越像且不随基座模�
 
 ---
 
-## M5 · 开放生态、自托管服务与可选微调导出
+## M5 · 开放生态与可选微调导出
 
-- **Hono REST + Streamable HTTP MCP**：暴露 `/api/v1/*` 与 `/mcp/`，配备面向无头 Agent 的 **OAuth Device Flow**（`/api/v1/auth/device/code` & `/token`）、`/api/v1/prime` 自描述端点与令牌桶限流。
+> **挂起项说明**：MCP Server 与 REST API（含 Hono `/api/v1/*`、Streamable HTTP MCP、OAuth Device Flow）已按当前决策置于 **On Hold**，除非后续明确要求，否则暂不重新纳入路线图。
+
 - **Slop 自动挖掘器（`rt antislop mine`）**：独立实现对比 LLM 基线输出与高质量人类专栏的 1–3 元 n-gram 过度出现率分析，持续更新内置 AI 圈套话词库。
 - **Web 编辑台（可选）**：可视化展示 `StyleProfile` 雷达图、Blind Lineup 盲测回放与 `P1` 规则审批流。
 - **标准开源偏好数据导出（可选 `@realtalk/preference-export`）**：从用户确认的拦截与修改日志导出标准 `{ prompt, chosen, rejected }` JSONL 数据集，直接兼容主流开源 DPO / ORPO / TRL 微调框架，微调后的 OpenAI-compatible 端点通过配置挂回 `realTalk`。

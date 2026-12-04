@@ -21,17 +21,18 @@ flowchart LR
 
 ### 1.1 输入源适配器与安全防护（MVP）
 
-| 适配器 | 实现方式 | 安全与工程约束 |
-| :--- | :--- | :--- |
-| **`file`** | `.md` / `.txt`（剥离 YAML Frontmatter）；`.html` 用 `linkedom` + `@mozilla/readability`；支持单文件与目录递归 | 仅保存脱敏 `sourceLabel`（文件 basename），绝不把本机绝对路径注入 Prompt |
-| **`url`** | `fetch` + `linkedom` + `@mozilla/readability` | **SSRF 防护**：仅允许 `http:`/`https:`，解析 DNS 拒绝内网/回环 IP（`127.0.0.0/8`、`10.0.0.0/8`、`169.254.0.0/16`、`192.168.0.0/16`、`::1`）；10s 超时、5MB 上限；`sourceLabel` 存 `domain + title` |
-| **`rss`** | `rss-parser` 拉取 Substack / 博客 RSS/Atom 全文（无正文时复用 `url` 安全抓取） | 默认拉取最近 50 篇，支持 `--limit`；同上 SSRF 约束 |
-| *(延后 M3)* | `.docx` (`mammoth`)、PDF、`--site` 整站爬取、专有平台导出包解析 | — |
+| 适配器      | 实现方式                                                                                                      | 安全与工程约束                                                                                                                                                                                     |
+| :---------- | :------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`file`**  | `.md` / `.txt`（剥离 YAML Frontmatter）；`.html` 用 `linkedom` + `@mozilla/readability`；支持单文件与目录递归 | 仅保存脱敏 `sourceLabel`（文件 basename），绝不把本机绝对路径注入 Prompt                                                                                                                           |
+| **`url`**   | `fetch` + `linkedom` + `@mozilla/readability`                                                                 | **SSRF 防护**：仅允许 `http:`/`https:`，解析 DNS 拒绝内网/回环 IP（`127.0.0.0/8`、`10.0.0.0/8`、`169.254.0.0/16`、`192.168.0.0/16`、`::1`）；10s 超时、5MB 上限；`sourceLabel` 存 `domain + title` |
+| **`rss`**   | `rss-parser` 拉取 Substack / 博客 RSS/Atom 全文（无正文时复用 `url` 安全抓取）                                | 默认拉取最近 50 篇，支持 `--limit`；同上 SSRF 约束                                                                                                                                                 |
+| _(延后 M3)_ | `.docx` (`mammoth`)、PDF、`--site` 整站爬取、专有平台导出包解析                                               | —                                                                                                                                                                                                  |
 
 ### 1.2 保护区剥离（Clean-Text Extraction）
 
 入库统计与改写前，按固定正则/AST 规则剥离以下非散文块（在 `personalize`/`humanize` 时替换为 `[[MASK_001]]` 占位并在结束时还原）：
-1. **所有代码块**：Fenced code blocks（```` ```...``` ````）与**所有行内代码**（`` `...` ``，防止后续全半角标点替换误伤 `` `a,b` ``）；
+
+1. **所有代码块**：Fenced code blocks（` ```...``` `）与**所有行内代码**（`` `...` ``，防止后续全半角标点替换误伤 `` `a,b` ``）；
 2. **Markdown 引用块**（`^> .*`）、Markdown 表格、图片与 Base64；
 3. **参考文献区**（`## References` / `## 参考资料` 之后）与可配置底部模板正则（`corpus.footerPatterns`）；
 4. **技术字面量临时保护**：在运行标点归一化前保护 URL、CLI Flag（`--foo-bar`）、小数/千分位/时间/比例（`\d+[:.,]\d+`）。
@@ -46,6 +47,7 @@ flowchart LR
 ### 1.4 中英混排语言判定与折算规则
 
 AI 博主常见「中文句中高频夹杂英文术语」，统一按**语言字符当量**划分，消除 `mixed` 孤岛：
+
 - 定义每个英文单词折算 **2 个中文字符当量**；
 - 若一篇文档（或段落切块）中 **CJK 字符当量占比 `≥ 25%`**，归入 **`zh`** 桶，并用 `englishMixPer100Chars` 刻画混杂程度；
 - 若 **CJK 占比 `< 5%` 且拉丁词 `≥ 80%`**，归入 **`en`** 桶；
@@ -61,35 +63,36 @@ AI 博主常见「中文句中高频夹杂英文术语」，统一按**语言字
 
 ### 2.1 中文特征 (`ZhMeasurements`)
 
-| 维度 | 指标 Key | 口径说明 |
-| :--- | :--- | :--- |
-| **句段节奏** | `sentenceLenUnits` | 句长（1 汉字=1，1 英文词=2 当量）：`{ mean, stdev, p50, p90 }` |
-| | `paragraphLenSentences` | 每段句数 `{ mean, stdev }` + `oneSentenceParaRate`（单句成段率） |
-| **标点指纹** | `punctPer1kUnits` | 每千字当量中 `，`, `。`, `！`, `？`, `；`, `：`, `……`, `——`, `“”`, `「」` 各自的 `{ mean, stdev }` |
-| | `cjkPunctPurity` | 全角标点 / 总标点 `{ mean, stdev }` |
-| | `panguSpacingRate` | 中英文交界处带空格比例 `[0, 1]` `{ mean, stdev }` |
-| **虚词与口语** | `modalParticlesPer1k` | 语气词（吧/呢/啊/嘛/呀/哈）每千字频率 `{ mean, stdev }` |
-| | `colloquialConnectorsPer1k` | 口头连接词（其实/就是/所以/不过/说白了/说实话）频率 `{ mean, stdev }` |
-| **修辞与立场** | `questionRate` / `exclamationRate` | 问句占比、感叹句占比 `{ mean, stdev }` |
-| | `pronounRates` | `firstPerson`（我/我们/笔者）、`secondPerson`（你/大家/各位）每千字 `{ mean, stdev }` |
-| **AI 混排特征** | `englishMixPer100Units` | 每百中文当量夹杂英文技术词数 `{ mean, stdev }` |
-| | `emojiPer1kUnits` | Emoji 频率 `{ mean, stdev }` |
+| 维度            | 指标 Key                           | 口径说明                                                                                           |
+| :-------------- | :--------------------------------- | :------------------------------------------------------------------------------------------------- |
+| **句段节奏**    | `sentenceLenUnits`                 | 句长（1 汉字=1，1 英文词=2 当量）：`{ mean, stdev, p50, p90 }`                                     |
+|                 | `paragraphLenSentences`            | 每段句数 `{ mean, stdev }` + `oneSentenceParaRate`（单句成段率）                                   |
+| **标点指纹**    | `punctPer1kUnits`                  | 每千字当量中 `，`, `。`, `！`, `？`, `；`, `：`, `……`, `——`, `“”`, `「」` 各自的 `{ mean, stdev }` |
+|                 | `cjkPunctPurity`                   | 全角标点 / 总标点 `{ mean, stdev }`                                                                |
+|                 | `panguSpacingRate`                 | 中英文交界处带空格比例 `[0, 1]` `{ mean, stdev }`                                                  |
+| **虚词与口语**  | `modalParticlesPer1k`              | 语气词（吧/呢/啊/嘛/呀/哈）每千字频率 `{ mean, stdev }`                                            |
+|                 | `colloquialConnectorsPer1k`        | 口头连接词（其实/就是/所以/不过/说白了/说实话）频率 `{ mean, stdev }`                              |
+| **修辞与立场**  | `questionRate` / `exclamationRate` | 问句占比、感叹句占比 `{ mean, stdev }`                                                             |
+|                 | `pronounRates`                     | `firstPerson`（我/我们/笔者）、`secondPerson`（你/大家/各位）每千字 `{ mean, stdev }`              |
+| **AI 混排特征** | `englishMixPer100Units`            | 每百中文当量夹杂英文技术词数 `{ mean, stdev }`                                                     |
+|                 | `emojiPer1kUnits`                  | Emoji 频率 `{ mean, stdev }`                                                                       |
 
 ### 2.2 英文特征 (`EnMeasurements`)
 
-| 维度 | 指标 Key | 口径说明 |
-| :--- | :--- | :--- |
-| **句段节奏** | `sentenceLenWords` | 每句词数 `{ mean, stdev, p50, p90 }` |
-| | `paragraphLenSentences` | 每段句数 `{ mean, stdev }` + `oneSentenceParaRate` |
-| **标点指纹** | `punctPer1kWords` | 每千词中 `,`, `;`, `:`, `—` (em-dash), `()`, `!`, `?`, `...` 各自的 `{ mean, stdev }` |
-| **口语与立场** | `contractionRate` | 缩写（`don't`/`it's`/`we're`）占可缩写形式比例 `{ mean, stdev }` |
-| | `questionRate` / `exclamationRate` | 问句/感叹句占比 `{ mean, stdev }` |
-| | `pronounRates` | `firstPerson` (`I/we/my`)、`secondPerson` (`you/your`)、`thirdPerson` `{ mean, stdev }` |
-| | `emojiPer1kWords` | Emoji 频率 `{ mean, stdev }` |
+| 维度           | 指标 Key                           | 口径说明                                                                                |
+| :------------- | :--------------------------------- | :-------------------------------------------------------------------------------------- |
+| **句段节奏**   | `sentenceLenWords`                 | 每句词数 `{ mean, stdev, p50, p90 }`                                                    |
+|                | `paragraphLenSentences`            | 每段句数 `{ mean, stdev }` + `oneSentenceParaRate`                                      |
+| **标点指纹**   | `punctPer1kWords`                  | 每千词中 `,`, `;`, `:`, `—` (em-dash), `()`, `!`, `?`, `...` 各自的 `{ mean, stdev }`   |
+| **口语与立场** | `contractionRate`                  | 缩写（`don't`/`it's`/`we're`）占可缩写形式比例 `{ mean, stdev }`                        |
+|                | `questionRate` / `exclamationRate` | 问句/感叹句占比 `{ mean, stdev }`                                                       |
+|                | `pronounRates`                     | `firstPerson` (`I/we/my`)、`secondPerson` (`you/your`)、`thirdPerson` `{ mean, stdev }` |
+|                | `emojiPer1kWords`                  | Emoji 频率 `{ mean, stdev }`                                                            |
 
 ### 2.3 `computeStylometricDistance` 计算公式
 
 仅使用草稿与目标同语言下的标量 `{ mean, stdev }` 特征向量（如句长均值、单句段率、关键标点密度、人称率、混排率）：
+
 - 设第 $i$ 项特征在草稿中的值为 $x_i$，博主基线为 $(\mu_i, \sigma_i)$，令平滑分母 $s_i = \max(\sigma_i,\ \epsilon_i)$（其中长度类 $\epsilon=1.0$，比率类 $\epsilon=0.05$，密度类 $\epsilon=0.5$，防止 $\sigma_i = 0$ 除零爆炸）；
 - 单维截断 z-score：$z_i = \min(|x_i - \mu_i| / s_i,\ 5.0)$；
 - 最终距离：$\text{stylometricDistance} = \frac{1}{M}\sum_{i=1}^{M} z_i$；
@@ -100,6 +103,7 @@ AI 博主常见「中文句中高频夹杂英文术语」，统一按**语言字
 ## 3. StyleProfile 合成（MVP 单轮采样）
 
 对于 30–100 篇博主的典型语料：
+
 - 结合 `MeasurementsBundle`（统计值 + 跨 ≥ 3 篇出现的签名短语候选、高频段首/段尾句型）+ 按渠道均衡抽样的代表性真迹摘录（总输入上限 **12,000 tokens**），**单次调用 `ProfileSynthesizer`** 合成 `StyleProfile` 并写入 `profile_versions`（Map-Reduce 分批合并留作 M3 扩展）。
 - **样本量置信度分级**：
   - `corpusDocs < 15`：`confidence: 'low'`（CLI/MCP 提醒，Writer 注入 **5** 段真迹提高锚定权重）；

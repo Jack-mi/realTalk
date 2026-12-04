@@ -7,6 +7,7 @@
 ## 1. 设计原则：清洗与声线解耦
 
 不在 `Writer` 的 System Prompt 中堆砌几十条“不要写 A/B/C”，而是通过两道关卡协同处理：
+
 1. **中游审稿 (`EditorialCritic`)**：读取少量高权重规则提示，重点消灭空洞总结段、逻辑跳跃和通稿腔；
 2. **下游外科手术 (`TopEditor`)**：先执行 100% 确定性正则与排版修复；仅将剩余 `severity: 'block'` 命中的**单句 ±1 句上下文**交给轻量模型局部替换，绝不重写整段。
 
@@ -32,25 +33,26 @@
 
 ### 3.1 中文 AI 博主重灾区规则
 
-| 规则 ID | 类别 | 匹配模式 | 触发门槛 | 修复策略 |
-| :--- | :--- | :--- | :--- | :--- |
-| `zh-slop-buzzwords` | 公关大词 | `赋能`、`抓手`、`生态矩阵`、`范式转移`、`颠覆性创新`、`里程碑式突破`、`闭环`（仅非技术控制词组如`形成.*闭环`） | `maxPerDoc: 0` | `llm` 替换为具体机制/动作 |
-| `zh-slop-openers` | AI 导语/总结腔 | `值得注意的是`、`不可否认的是`、`总而言之`、`综上所述`、`由此可见`、`毫无疑问`、`归根结底` | `maxPerDoc: 0` | 句首安全 `delete` 或换口语过渡 |
-| `zh-slop-metaphors` | 翻译腔通稿比喻 | `掀起了新一轮.*浪潮`、`揭开了.*序幕`、`重塑了.*格局`、`堪称一场.*革命` | `maxPerDoc: 0` | `llm` 删去空洞修辞，直述影响 |
-| `zh-struct-not-but` | 对称对比套话 | `不是.{1,20}，而是`、`不仅.{1,20}，更` | `maxPerDoc: 1`（保留第 1 次） | `llm` 将超频处改为直陈句 |
-| `zh-struct-emoji-card` | AI 清单卡片模板 | 连续 `≥ 3` 行 `^(✅\|🚀\|💡\|🔥)\s*\*\*[^*]+\*\*[：:]` | `wechat` / `newsletter` 禁止 | `llm` 改写为自然段或普通列表 |
-| `zh-punct-cjk-width` | 全半角与混排标点 | 中文字符紧邻半角 `,` `;` `:`（已遮罩代码/URL/数字比例外）；异常高密度 `——` | 动态校准 | `punct` 确定性修复（遵循作者 `panguSpacingRate` 与全角偏好） |
+| 规则 ID                | 类别             | 匹配模式                                                                                                       | 触发门槛                      | 修复策略                                                     |
+| :--------------------- | :--------------- | :------------------------------------------------------------------------------------------------------------- | :---------------------------- | :----------------------------------------------------------- |
+| `zh-slop-buzzwords`    | 公关大词         | `赋能`、`抓手`、`生态矩阵`、`范式转移`、`颠覆性创新`、`里程碑式突破`、`闭环`（仅非技术控制词组如`形成.*闭环`） | `maxPerDoc: 0`                | `llm` 替换为具体机制/动作                                    |
+| `zh-slop-openers`      | AI 导语/总结腔   | `值得注意的是`、`不可否认的是`、`总而言之`、`综上所述`、`由此可见`、`毫无疑问`、`归根结底`                     | `maxPerDoc: 0`                | 句首安全 `delete` 或换口语过渡                               |
+| `zh-slop-metaphors`    | 翻译腔通稿比喻   | `掀起了新一轮.*浪潮`、`揭开了.*序幕`、`重塑了.*格局`、`堪称一场.*革命`                                         | `maxPerDoc: 0`                | `llm` 删去空洞修辞，直述影响                                 |
+| `zh-struct-not-but`    | 对称对比套话     | `不是.{1,20}，而是`、`不仅.{1,20}，更`                                                                         | `maxPerDoc: 1`（保留第 1 次） | `llm` 将超频处改为直陈句                                     |
+| `zh-struct-emoji-card` | AI 清单卡片模板  | 连续 `≥ 3` 行 `^(✅\|🚀\|💡\|🔥)\s*\*\*[^*]+\*\*[：:]`                                                         | `wechat` / `newsletter` 禁止  | `llm` 改写为自然段或普通列表                                 |
+| `zh-punct-cjk-width`   | 全半角与混排标点 | 中文字符紧邻半角 `,` `;` `:`（已遮罩代码/URL/数字比例外）；异常高密度 `——`                                     | 动态校准                      | `punct` 确定性修复（遵循作者 `panguSpacingRate` 与全角偏好） |
 
 ### 3.2 英文 AI 博主重灾区规则
 
-| 规则 ID | 类别 | 匹配模式 | 触发门槛 | 修复策略 |
-| :--- | :--- | :--- | :--- | :--- |
-| `en-slop-vocab` | 高频 AI 词 | `delve`, `tapestry`, `testament`, `underscore`, `paramount`, `pivotal`, `meticulous`, `intricate` | `maxPerDoc: 0` | `llm` 换具体动词/名词 |
-| `en-slop-transitions` | 套路过渡 | `It's worth noting that`, `In today's fast-paced world`, `At the end of the day`, `In conclusion`, `Let's dive in` | `maxPerDoc: 0` | `delete` 或局部改写 |
-| `en-struct-contrast` | 对偶句式 | `It's not (just )?about .+?, it's about`, `Not only .+, but also` | `maxPerDoc: 1` | `llm` 改写超频句 |
-| `en-punct-emdash` | Em-dash 超频 | `—` 频率超出 `max(3.0, authorMean + 1.5 * authorStdev)` per 1k words | 动态校准 | `punct` 超额部分拆为逗号/括号/句号 |
+| 规则 ID               | 类别         | 匹配模式                                                                                                           | 触发门槛       | 修复策略                           |
+| :-------------------- | :----------- | :----------------------------------------------------------------------------------------------------------------- | :------------- | :--------------------------------- |
+| `en-slop-vocab`       | 高频 AI 词   | `delve`, `tapestry`, `testament`, `underscore`, `paramount`, `pivotal`, `meticulous`, `intricate`                  | `maxPerDoc: 0` | `llm` 换具体动词/名词              |
+| `en-slop-transitions` | 套路过渡     | `It's worth noting that`, `In today's fast-paced world`, `At the end of the day`, `In conclusion`, `Let's dive in` | `maxPerDoc: 0` | `delete` 或局部改写                |
+| `en-struct-contrast`  | 对偶句式     | `It's not (just )?about .+?, it's about`, `Not only .+, but also`                                                  | `maxPerDoc: 1` | `llm` 改写超频句                   |
+| `en-punct-emdash`     | Em-dash 超频 | `—` 频率超出 `max(3.0, authorMean + 1.5 * authorStdev)` per 1k words                                               | 动态校准       | `punct` 超额部分拆为逗号/括号/句号 |
 
 ### 技术词白名单（防误杀）
+
 内置 AI 技术术语白名单（如 `closed-loop control`、`self-attention`、`landscape` 在 `RL loss landscape` 语境下不触发），并支持用户通过 `realtalk.config.json` 的 `antislop.whitelistTerms` 追加项目专有词。
 
 ---
