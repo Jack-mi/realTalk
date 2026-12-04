@@ -1,0 +1,54 @@
+realTalk
+Copyright 2026 realTalk Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Architectural Inspiration & Clean-Room Policy
+================================================================================
+
+realTalk is an original TypeScript/Node clean-room design and implementation.
+No source code, prompt templates, wordlists, or serialized schemas from
+third-party repositories are copied into this project unless explicitly
+compatible and attributed. During architectural research, the following
+projects and public specifications informed our high-level design:
+
+1. Spiral 4.0 & @every-env/spiral-cli (Every, Inc.)
+   - CLI package (@every-env/spiral-cli) is MIT-licensed.
+   - Informed: agent-native CLI/MCP/REST surface, `needs_input` agent-to-agent
+     dispatch protocol, decoupling `personalize` vs `humanize` (top-edit pass),
+     multi-channel campaigns, and Blind Lineup evaluation loop.
+
+2. write-like-me-mcp (https://github.com/gwicho38/write-like-me-mcp)
+   - License: MIT (Copyright 2026 write-like-me-mcp contributors).
+   - Informed: prose hygiene filtering, per-language metric aggregation,
+     content-hash deduplication, and SQLite FTS5 excerpt retrieval.
+
+3. writing-tools-mcp (https://github.com/wdm0006/writing-tools-mcp)
+   - License: MIT (Copyright 2025 Will McGinnis).
+   - Informed: uniform `findings` diagnostics, z-score stylometric delta
+     tracking, and the empirical finding in `docs/preference-foundation.md`
+     that stylometric proximity alone is not a reliable preference signal.
+
+4. writing-style-skill (https://github.com/jzOcb/writing-style-skill)
+   - License: MIT (declared in README.md; no standalone LICENSE file in repo).
+   - Informed: two-point `original` vs `final` observation loop, P0/P1/P2
+     confidence-tiered rule promotion with rollback, and 1-10 Voice Dimensions.
+
+5. auto-antislop (https://github.com/sam-paech/auto-antislop)
+   - Repository contains no separate LICENSE file (arXiv:2510.15061).
+   - Informed conceptually only via its published paper: comparing LLM
+     generations against a human baseline to identify over-represented n-grams
+     for inference-time blocklists. No code, scripts, or weights are copied or
+     integrated.
+
+6. stylometric-transfer (https://github.com/ngpepin/stylometric-transfer)
+   - License: PolyForm Noncommercial License 1.0.0.
+   - STRICT TWO-WALL CLEAN-ROOM BOUNDARY: Because PolyForm Noncommercial
+     restricts commercial use and is incompatible with Apache-2.0, NO source
+     code, JSON schemas, wordlists, config files, or prompts from
+     `stylometric-transfer` are copied, translated, or referenced during
+     implementation. Only high-level academic concepts (separating quantitative
+     corpus measurements from qualitative rewriting targets, masking protected
+     Markdown blocks, and reporting structured deviations) informed our
+     independent architecture.
