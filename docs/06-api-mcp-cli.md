@@ -2,31 +2,33 @@
 
 本文档建立 Spiral 4.0 公开能力与 `realTalk` CLI (`rt`) 的完整映射，定义 `--json` 输出契约与错误码模型，并明确开源版对商业化计费端点的取舍。
 
-> **范围锁定说明**：当前仅以 **CLI（`rt` + `--json` + `stdin`）** 作为唯一对外入口；**MCP Server 与 REST API 均已挂起（On Hold）**，除非后续明确要求，否则不纳入当前规划与实现。
+> **范围锁定说明**：当前以 **CLI（`rt` + `--json` + `stdin`）** 与纯本地只读面板 **`rt ui`（仅 `127.0.0.1` loopback）** 作为对外交互入口；**MCP Server 与公共 REST API（`/api/v1/*`）仍处于挂起状态（On Hold）**，除非后续明确要求，否则不纳入当前实现。
 
 ---
 
 ## 1. Spiral 4.0 端点 ↔ realTalk CLI (`rt`) 对照表
 
-| Spiral 4.0 端点 / 能力                      | realTalk CLI (`rt`)                                                                         | 阶段与差异说明                                           |
-| :------------------------------------------ | :------------------------------------------------------------------------------------------ | :------------------------------------------------------- |
-| `POST /api/v1/generate`                     | `rt write <prompt> -s <style> -c <ch...> [--mode interactive\|instant] [--verify] [--json]` | **MVP**；默认线性出稿，`--verify` 开在线盲测             |
-| `POST /api/v1/generate` (回填 `session_id`) | `rt respond <sessionId> --answers <json> [--force] [--json]`                                | **MVP**；支持 `--force` 跳过补充直接起草                 |
-| `POST /api/v1/personalize`                  | `rt rewrite <file> -s <style> -c <ch> [--verify] [--json]`                                  | **MVP**；保义声线改写 + Top-Edit + 原意校验              |
-| `POST /api/v1/humanize`                     | `rt clean <file> [--lang zh\|en] [-c <ch>] [--json]`                                        | **MVP**；仅走 Top-Edit 清洗（支持 stdin）                |
-| `/api/v1/writing-styles/`                   | `rt style create / list / show` _(M4 加 `rollback`)_                                        | **MVP**；管理与只读查询统一由 CLI 提供                   |
-| `/api/v1/setup/add-samples`                 | `rt style add <id> --file/--url/--rss`                                                      | **MVP**；支持单文件/目录递归/URL/RSS；M3 加 `--site`/PDF |
-| `/api/v1/examples/by-style/{id}`            | `rt examples <id> -q <query> [-c <ch>]`                                                     | **MVP**；返回脱敏 `sourceLabel` 与真迹段落               |
-| `/api/v1/sessions/{id}/drafts`              | `rt session show <id> [--json]`                                                             | **MVP**；查看会话状态、问题与草稿历史                    |
-| `/api/v1/workspaces/`                       | `rt workspace list / use`                                                                   | **M3**                                                   |
-| `/api/v1/saved-prompts/`                    | `rt prompt list / add`                                                                      | **M3**                                                   |
-| `/api/v1/auth/device/code` & `/token`       | **不做**（本地读 `~/.realtalk/`）                                                           | 本地 CLI 工具无需远程 OAuth Device Flow                  |
-| `/api/v1/billing/session-quota`             | **不做**                                                                                    | 开源自托管不做配额付费拦截                               |
-| `/api/v1/billing/usage-summary`             | `rt usage [--days 30]`                                                                      | **M3**；替换为本地 Token 与估算花费统计                  |
-| `/api/v1/prime`                             | `rt doctor` / `rt --help`                                                                   | **MVP**；本地环境自检与能力自描述                        |
-| _（Spiral 内部闭环外部化）_                 | `rt rate <file> -s <style> -c <ch> [--json]`                                                | **MVP**；对任意草稿出盲测 + 统计距离 + slop 报告         |
-| _（自监督评估）_                            | `rt eval build/run <styleId> [--baseline] [--json]`                                         | **MVP**；留出集回译构建 + 裸 Prompt 对照跑分             |
-| _（双点学习闭环）_                          | `rt learn record` / `rt learn improve`                                                      | **M4**                                                   |
+| Spiral 4.0 端点 / 能力                      | realTalk CLI (`rt`)                                                                                                                                                     | 阶段与差异说明                                                               |
+| :------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+| `POST /api/v1/generate`                     | `rt write <prompt> -s <style> -c <ch...> [--angles] [--drafts 1..3] [--prompt-template <name>] [--attach <files...>] [--mode interactive\|instant] [--verify] [--json]` | **已落地 (M0–M3)**；Angle Canvas、多版本起草与在线盲测                       |
+| `POST /api/v1/generate` (回填 `session_id`) | `rt respond <sessionId> [--angle <id>] [--answers <json>] [--force] [--json]`                                                                                           | **已落地 (M0–M3)**；支持 `--angle` 与 `--force` 跳过补充直接起草             |
+| `POST /api/v1/personalize`                  | `rt rewrite <file> -s <style> -c <ch> [--verify] [--json]`                                                                                                              | **已落地 (MVP)**；保义声线改写 + Top-Edit + 原意校验                         |
+| `POST /api/v1/humanize`                     | `rt clean <file> [--lang zh\|en] [-c <ch>] [--json]`                                                                                                                    | **已落地 (MVP)**；仅走 Top-Edit 清洗（支持 stdin）                           |
+| `/api/v1/writing-styles/`                   | `rt style create / list / show / reindex / versions / rollback --to <n>`                                                                                                | **已落地 (M0–M4)**；管理、向量索引与版本回滚统一由 CLI 提供                  |
+| `/api/v1/setup/add-samples`                 | `rt style add <id> --file/--url/--rss/--site`                                                                                                                           | **已落地 (M0–M3)**；支持 `.md/.txt/.html/.docx/.pdf`、URL/RSS 与站点增量抓取 |
+| `/api/v1/examples/by-style/{id}`            | `rt examples <id> -q <query> [-c <ch>]`                                                                                                                                 | **已落地 (M0–M3)**；混合检索（BM25 + 向量 + RRF + MMR）返回脱敏真迹段落      |
+| `/api/v1/sessions/{id}/drafts`              | `rt session show <id> [--json]` / `rt refine <id> <instruction>`                                                                                                        | **已落地 (M0–M3)**；查看会话状态、问题与局部精修历史                         |
+| `/api/v1/workspaces/`                       | `rt workspace list / create / use`                                                                                                                                      | **已落地 (M3)**                                                              |
+| `/api/v1/saved-prompts/`                    | `rt prompt list / add / remove`                                                                                                                                         | **已落地 (M3)**                                                              |
+| `/api/v1/auth/device/code` & `/token`       | **不做**（本地读 `~/.realtalk/` + 3 Provider 自动接线）                                                                                                                 | 支持 `openai` / `google-gemini` / `openrouter`                               |
+| `/api/v1/billing/session-quota`             | **不做**                                                                                                                                                                | 开源自托管不做配额付费拦截                                                   |
+| `/api/v1/billing/usage-summary`             | `rt usage [--days 30]`                                                                                                                                                  | **已落地 (M3)**；本地 Token 与估算花费统计                                   |
+| `/api/v1/prime`                             | `rt doctor` / `rt --help`                                                                                                                                               | **已落地 (MVP)**；本地环境自检与能力自描述                                   |
+| _（Spiral 内部闭环外部化）_                 | `rt rate <file> -s <style> -c <ch> [--rubric] [--json]`                                                                                                                 | **已落地 (M0–M4)**；盲测 + 4 维 Rubric + 统计距离 + slop 报告                |
+| _（自监督评估）_                            | `rt eval build / run [--baseline] [--rubric] / history <styleId> [--json]`                                                                                              | **已落地 (M0–M4)**；留出集回译构建、裸 Prompt 对照与版本历史趋势             |
+| _（双点学习闭环）_                          | `rt learn record` / `rt learn improve` / `rt learn approve`                                                                                                             | **已落地 (M4)**                                                              |
+| _（DSPy/Ax 编译优化）_                      | `rt optimize <styleId> [--optimizer gepa\|mipro]`                                                                                                                       | **已落地 (M4)**                                                              |
+| _（Anti-Slop 挖掘 / 偏好导出 / 本地 UI）_   | `rt antislop mine` / `rt export preferences` / `rt ui`                                                                                                                  | **已落地 (M5)**；本地 `127.0.0.1` loopback 面板                              |
 
 ---
 

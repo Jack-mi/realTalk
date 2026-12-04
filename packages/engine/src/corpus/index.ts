@@ -24,15 +24,17 @@ import {
   tokenizeForFts,
 } from "@realtalk/core";
 import { parseHTML } from "linkedom";
+import mammoth from "mammoth";
 import Parser from "rss-parser";
+import { extractText as extractPdfText } from "unpdf";
 import type { RealTalkStore } from "../store/index.js";
 
 const MAX_FETCH_BYTES = 5 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 10_000;
+const SUPPORTED_FILE_EXTS = new Set([".md", ".txt", ".html", ".htm", ".docx", ".pdf"]);
 
 export function isPrivateOrReservedIp(ip: string): boolean {
   const lower = ip.toLowerCase();
-  // Handle IPv4-mapped IPv6 addresses like ::ffff:127.0.0.1
   const v4Mapped = lower.startsWith("::ffff:") ? lower.slice(7) : lower;
 
   if (isIP(v4Mapped) === 4) {
@@ -43,21 +45,21 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // Multicast / reserved
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
     return false;
   }
 
   if (isIP(lower) === 6) {
     if (lower === "::" || lower === "::1") return true;
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA fc00::/7
+    if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
     if (
       lower.startsWith("fe80") ||
       lower.startsWith("fe9") ||
       lower.startsWith("fea") ||
       lower.startsWith("feb")
     ) {
-      return true; // Link-local fe80::/10
+      return true;
     }
     return false;
   }
@@ -132,7 +134,7 @@ export async function safeFetchText(
         redirect: "manual",
         signal: controller.signal,
         headers: {
-          "user-agent": "realTalk-corpus-ingestor/0.1 (+https://github.com/realtalk)",
+          "user-agent": "realTalk-corpus-ingestor/0.1 (+https://github.com/Jack-mi/realTalk)",
         },
       });
     } finally {
@@ -204,7 +206,6 @@ export function extractFromHtml(
   text: string;
 } {
   const { document } = parseHTML(html);
-  // Readability checks documentURI
   try {
     Object.defineProperty(document, "documentURI", { value: urlStr, configurable: true });
   } catch {
@@ -249,7 +250,6 @@ export function chunkCleanProse(
   const measureSize = (t: string, l: Lang) =>
     l === "zh" ? measureTextUnits(t).zhEquivalentUnits : measureTextUnits(t).latinWords;
 
-  // First break down any individual paragraph exceeding maxLimit at sentence boundaries
   const normalizedUnits: string[] = [];
   for (const para of rawParas) {
     const pLang = detectLang(para, docLang);
@@ -273,7 +273,6 @@ export function chunkCleanProse(
     if (buf) normalizedUnits.push(buf);
   }
 
-  // Merge small adjacent paragraphs up to target range
   const chunks: string[] = [];
   let current = "";
   for (const unit of normalizedUnits) {
@@ -311,7 +310,7 @@ function collectFilesRecursive(targetPath: string): string[] {
   const stat = statSync(targetPath);
   if (stat.isFile()) {
     const ext = extname(targetPath).toLowerCase();
-    return [".md", ".txt", ".html", ".htm"].includes(ext) ? [targetPath] : [];
+    return SUPPORTED_FILE_EXTS.has(ext) ? [targetPath] : [];
   }
   if (!stat.isDirectory()) return [];
 
@@ -323,7 +322,7 @@ function collectFilesRecursive(targetPath: string): string[] {
       out.push(...collectFilesRecursive(full));
     } else if (entry.isFile()) {
       const ext = extname(entry.name).toLowerCase();
-      if ([".md", ".txt", ".html", ".htm"].includes(ext)) {
+      if (SUPPORTED_FILE_EXTS.has(ext)) {
         out.push(full);
       }
     }
@@ -331,8 +330,84 @@ function collectFilesRecursive(targetPath: string): string[] {
   return out.sort();
 }
 
+function extractLocUrlsFromXml(xml: string): string[] {
+  const urls: string[] = [];
+  for (const match of xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)) {
+    if (match[1]) urls.push(match[1].trim());
+  }
+  return urls;
+}
+
+async function discoverSiteUrls(
+  rootUrl: URL,
+  limit: number,
+  fetchImpl: typeof fetch,
+): Promise<string[]> {
+  const origin = rootUrl.origin;
+  const discovered: string[] = [];
+  const seen = new Set<string>();
+
+  const pushUrl = (u: string) => {
+    try {
+      const parsed = new URL(u, origin);
+      if (parsed.origin !== origin) return;
+      if (!["http:", "https:"].includes(parsed.protocol)) return;
+      const clean = `${parsed.origin}${parsed.pathname}${parsed.search}`;
+      if (seen.has(clean)) return;
+      seen.add(clean);
+      discovered.push(clean);
+    } catch {
+      // Ignore malformed link
+    }
+  };
+
+  // 1. Try /sitemap.xml
+  const sitemapUrl = `${origin}/sitemap.xml`;
+  try {
+    const sm = await safeFetchText(sitemapUrl, fetchImpl);
+    const locs = extractLocUrlsFromXml(sm.text);
+    const subSitemaps = locs.filter((u) => u.endsWith(".xml"));
+    for (const loc of locs) {
+      if (!loc.endsWith(".xml")) pushUrl(loc);
+      if (discovered.length >= limit) break;
+    }
+    for (const sub of subSitemaps.slice(0, 5)) {
+      if (discovered.length >= limit) break;
+      try {
+        const subRes = await safeFetchText(sub, fetchImpl);
+        for (const loc of extractLocUrlsFromXml(subRes.text)) {
+          if (!loc.endsWith(".xml")) pushUrl(loc);
+          if (discovered.length >= limit) break;
+        }
+      } catch {
+        // Skip unreadable sub-sitemap
+      }
+    }
+  } catch {
+    // Fallback to crawling links from rootUrl
+  }
+
+  // 2. Fallback: extract same-origin <a href="..."> from start page
+  if (discovered.length === 0) {
+    const page = await safeFetchText(rootUrl.toString(), fetchImpl);
+    const { document } = parseHTML(page.text);
+    const anchors = document.querySelectorAll("a[href]");
+    for (const a of anchors) {
+      const href = a.getAttribute("href");
+      if (!href || href.startsWith("#") || href.startsWith("mailto:")) continue;
+      pushUrl(href);
+      if (discovered.length >= limit) break;
+    }
+    if (discovered.length === 0) {
+      pushUrl(rootUrl.toString());
+    }
+  }
+
+  return discovered.slice(0, limit);
+}
+
 export interface IngestCandidate {
-  sourceType: "file" | "text" | "url" | "rss";
+  sourceType: "file" | "text" | "url" | "rss" | "site";
   sourceRef: string;
   sourceLabel: string;
   title?: string;
@@ -352,6 +427,7 @@ export async function ingestSamples(
   options: IngestOptions = {},
 ): Promise<IngestReport> {
   store.requireStyle(styleId);
+  const fetchImpl = options.fetchImpl ?? fetch;
 
   const report: IngestReport = {
     styleId,
@@ -393,9 +469,29 @@ export async function ingestSamples(
 
       for (const filePath of files) {
         try {
-          const raw = readFileSync(filePath, "utf8");
           const ext = extname(filePath).toLowerCase();
-          if (ext === ".html" || ext === ".htm") {
+          if (ext === ".docx") {
+            const buffer = readFileSync(filePath);
+            const result = await mammoth.extractRawText({ buffer });
+            candidates.push({
+              sourceType: "file",
+              sourceRef: filePath,
+              sourceLabel: basename(filePath),
+              rawText: result.value,
+              channel: src.channel,
+            });
+          } else if (ext === ".pdf") {
+            const buffer = readFileSync(filePath);
+            const { text } = await extractPdfText(new Uint8Array(buffer), { mergePages: true });
+            candidates.push({
+              sourceType: "file",
+              sourceRef: filePath,
+              sourceLabel: basename(filePath),
+              rawText: text,
+              channel: src.channel,
+            });
+          } else if (ext === ".html" || ext === ".htm") {
+            const raw = readFileSync(filePath, "utf8");
             const parsed = extractFromHtml(raw);
             candidates.push({
               sourceType: "file",
@@ -406,6 +502,7 @@ export async function ingestSamples(
               channel: src.channel,
             });
           } else {
+            const raw = readFileSync(filePath, "utf8");
             candidates.push({
               sourceType: "file",
               sourceRef: filePath,
@@ -422,7 +519,7 @@ export async function ingestSamples(
     }
 
     if (src.kind === "url") {
-      const fetched = await safeFetchText(src.url, options.fetchImpl);
+      const fetched = await safeFetchText(src.url, fetchImpl);
       const isHtml =
         fetched.contentType.includes("html") || fetched.text.trimStart().startsWith("<");
       const extracted = isHtml
@@ -443,7 +540,7 @@ export async function ingestSamples(
     }
 
     if (src.kind === "rss") {
-      const fetchedFeed = await safeFetchText(src.feedUrl, options.fetchImpl);
+      const fetchedFeed = await safeFetchText(src.feedUrl, fetchImpl);
       const parser = new Parser();
       const feed = await parser.parseString(fetchedFeed.text);
       const limit = src.limit ?? 50;
@@ -461,7 +558,7 @@ export async function ingestSamples(
         }
         if (text.trim().length < 50 && item.link) {
           try {
-            const full = await safeFetchText(item.link, options.fetchImpl);
+            const full = await safeFetchText(item.link, fetchImpl);
             text = extractFromHtml(full.text, full.url.toString()).text;
           } catch (err) {
             if (err instanceof RealTalkError && err.code === "SSRF_BLOCKED") throw err;
@@ -479,10 +576,41 @@ export async function ingestSamples(
           channel: src.channel,
         });
       }
+      continue;
+    }
+
+    if (src.kind === "site") {
+      const rootUrl = await assertSafePublicUrl(src.url);
+      const limit = src.limit ?? 50;
+      const pageUrls = await discoverSiteUrls(rootUrl, limit, fetchImpl);
+
+      for (const pageUrl of pageUrls) {
+        if (store.hasDocumentSourceRef(styleId, pageUrl)) {
+          report.skippedDuplicates += 1;
+          continue;
+        }
+        try {
+          const fetched = await safeFetchText(pageUrl, fetchImpl);
+          const extracted = extractFromHtml(fetched.text, fetched.url.toString());
+          const label = extracted.title
+            ? `${fetched.url.hostname} - ${extracted.title}`
+            : fetched.url.hostname;
+          candidates.push({
+            sourceType: "site",
+            sourceRef: fetched.url.toString(),
+            sourceLabel: label,
+            title: extracted.title,
+            rawText: extracted.text,
+            channel: src.channel,
+          });
+        } catch (err) {
+          if (err instanceof RealTalkError && err.code === "SSRF_BLOCKED") throw err;
+          report.skippedUnreadable += 1;
+        }
+      }
     }
   }
 
-  // Load existing corpus docs for near-duplicate SimHash clustering
   const existingDocs = store.listDocuments(styleId).map((d) => ({
     clusterId: d.clusterId,
     cleanText: d.cleanText,
@@ -508,7 +636,6 @@ export async function ingestSamples(
     const lang = detectLang(cleanText);
     const simhash = computeSimHash64(cleanText, lang);
 
-    // Near-duplicate cluster match (Hamming <= 6 or 3-gram Jaccard >= 0.65)
     let matchedClusterId: string | undefined;
     for (const prev of existingDocs) {
       if (prev.lang !== lang) continue;

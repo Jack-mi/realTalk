@@ -20,13 +20,13 @@ export const ModelFamilySchema = z.enum([
 ]);
 
 export interface ProviderConfig {
-  type: "anthropic" | "openai" | "google-gemini" | "openai-compatible";
+  type: "openai" | "google-gemini" | "openrouter";
   apiKeyEnv: string;
   baseUrl?: string;
 }
 
 export const ProviderConfigSchema = z.object({
-  type: z.enum(["anthropic", "openai", "google-gemini", "openai-compatible"]),
+  type: z.enum(["openai", "google-gemini", "openrouter"]),
   apiKeyEnv: z.string().min(1),
   baseUrl: z.string().url().optional(),
 });
@@ -52,7 +52,14 @@ export interface RealTalkConfig {
     writer: ModelBinding;
     fast?: ModelBinding;
     judge?: ModelBinding;
+    judgeSecondary?: ModelBinding;
   };
+  embedding?: {
+    provider: string;
+    model: string;
+    dimensions?: number;
+  };
+  pricing?: Record<string, { inputPer1M: number; outputPer1M: number }>;
   eval: {
     requireCrossFamilyJudge: boolean;
     passThreshold: number;
@@ -81,7 +88,24 @@ export const RealTalkConfigSchema = z.object({
     writer: ModelBindingSchema,
     fast: ModelBindingSchema.optional(),
     judge: ModelBindingSchema.optional(),
+    judgeSecondary: ModelBindingSchema.optional(),
   }),
+  embedding: z
+    .object({
+      provider: z.string().min(1),
+      model: z.string().min(1),
+      dimensions: z.number().int().min(32).max(4096).optional(),
+    })
+    .optional(),
+  pricing: z
+    .record(
+      z.string(),
+      z.object({
+        inputPer1M: z.number().min(0),
+        outputPer1M: z.number().min(0),
+      }),
+    )
+    .optional(),
   eval: z
     .object({
       requireCrossFamilyJudge: z.boolean().default(true),
@@ -233,6 +257,25 @@ export const VoiceDimensionsSchema = z.object({
   reserved_expressive: z.number().min(1).max(10),
 });
 
+export interface ChannelStyleOverride {
+  channel: Channel;
+  docCount: number;
+  sentenceLenMean?: number;
+  hooks: string[];
+  closers: string[];
+  toneNotes: string;
+}
+
+export interface LearnedStyleRule {
+  id: string;
+  priority: "P0" | "P1" | "P2";
+  rule: string;
+  rationale: string;
+  status: "active" | "pending" | "rejected";
+  sourceObservationIds: string[];
+  createdAt: string;
+}
+
 export interface StyleProfile {
   id: string;
   version: number;
@@ -258,6 +301,9 @@ export interface StyleProfile {
     argumentMoves: string[];
   };
   styleGuideMarkdown: string;
+  channelOverrides?: Partial<Record<Channel, ChannelStyleOverride>>;
+  learnedRules?: LearnedStyleRule[];
+  zeroUsageAvoid?: string[];
   provenance: {
     corpusDocs: number;
     heldOutDocs: number;
@@ -283,7 +329,8 @@ export type SampleSource =
   | { kind: "file"; path: string; channel?: Channel }
   | { kind: "text"; title?: string; content: string; channel?: Channel }
   | { kind: "url"; url: string; channel?: Channel }
-  | { kind: "rss"; feedUrl: string; limit?: number; channel?: Channel };
+  | { kind: "rss"; feedUrl: string; limit?: number; channel?: Channel }
+  | { kind: "site"; url: string; limit?: number; channel?: Channel };
 
 export interface IngestReport {
   styleId: string;
@@ -384,6 +431,7 @@ export interface LlmResult<T> {
 export interface LlmClient {
   generateText(params: LlmGenerateParams<string>): Promise<LlmResult<string>>;
   generateObject<T>(params: LlmGenerateParams<T>): Promise<LlmResult<T>>;
+  embed?(texts: string[]): Promise<number[][]>;
 }
 
 export interface BlindLineupJudge {
@@ -454,12 +502,32 @@ export const MasterBriefSchema = z.object({
   constraints: z.array(z.string()).default([]),
 });
 
+export interface AngleOption {
+  id: string;
+  title: string;
+  angle: string;
+  hook: string;
+  outline: string[];
+  whyItFitsAuthor: string;
+}
+
+export const AngleOptionSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  angle: z.string().min(1),
+  hook: z.string().min(1),
+  outline: z.array(z.string().min(1)).min(2),
+  whyItFitsAuthor: z.string().min(1),
+});
+
 export interface AgentWriterInput {
   brief: MasterBrief;
   profile: StyleProfile;
   exemplars: RetrievedExemplar[];
   channelSpec: ChannelSpec;
+  selectedAngle?: AngleOption;
   retryFeedback?: string[];
+  variantIndex?: number;
 }
 
 export interface AgentCriticOutput {
@@ -479,6 +547,10 @@ export interface GenerateRequest {
   mode: "interactive" | "instant";
   verify?: boolean;
   force?: boolean;
+  useAngles?: boolean;
+  numDrafts?: number;
+  promptTemplate?: string;
+  workspaceId?: string;
   attachments?: AttachmentInput[];
   sessionId?: string;
 }
@@ -490,6 +562,10 @@ export const GenerateRequestSchema = z.object({
   mode: z.enum(["interactive", "instant"]).default("instant"),
   verify: z.boolean().optional(),
   force: z.boolean().optional(),
+  useAngles: z.boolean().optional(),
+  numDrafts: z.number().int().min(1).max(3).optional(),
+  promptTemplate: z.string().optional(),
+  workspaceId: z.string().optional(),
   attachments: z
     .array(
       z.object({
@@ -505,13 +581,29 @@ export const GenerateRequestSchema = z.object({
 export interface SessionRespondRequest {
   sessionId: string;
   answers: InterviewAnswer[];
+  selectedAngleId?: string;
   force?: boolean;
 }
 
 export const SessionRespondRequestSchema = z.object({
   sessionId: z.string().min(1),
-  answers: z.array(InterviewAnswerSchema),
+  answers: z.array(InterviewAnswerSchema).default([]),
+  selectedAngleId: z.string().optional(),
   force: z.boolean().optional(),
+});
+
+export interface RefineRequest {
+  sessionId: string;
+  instruction: string;
+  channel?: Channel;
+  draftId?: string;
+}
+
+export const RefineRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  instruction: z.string().min(1),
+  channel: ChannelSchema.optional(),
+  draftId: z.string().optional(),
 });
 
 export interface PersonalizeRequest {
@@ -542,6 +634,15 @@ export const HumanizeRequestSchema = z.object({
   styleId: z.string().optional(),
 });
 
+export interface RubricScores {
+  voiceAuthenticity: number;
+  argumentDepth: number;
+  antiSlopCleanliness: number;
+  channelFit: number;
+  overall: number;
+  notes: string;
+}
+
 export interface QualityReport {
   lineup?: {
     foolScore: number;
@@ -549,6 +650,13 @@ export interface QualityReport {
     shuffles: number;
     caughtReasons: string[];
   };
+  secondaryLineup?: {
+    foolScore: number;
+    nDistractors: number;
+    shuffles: number;
+    caughtReasons: string[];
+  };
+  rubric?: RubricScores;
   stylometricDistance: number;
   slopHits: Finding[];
   verbatim: {
@@ -583,6 +691,12 @@ export type GenerateResponse =
       questions: InterviewQuestion[];
     }
   | {
+      status: "needs_angle";
+      sessionId: string;
+      brief: MasterBrief;
+      angles: AngleOption[];
+    }
+  | {
       status: "complete";
       sessionId: string;
       drafts: DraftOutput[];
@@ -614,10 +728,84 @@ export interface EvalRunReport {
   runId: string;
   datasetId: string;
   modelId: string;
+  profileVersion?: number;
   baselineAvgFoolScore?: number;
   realTalkAvgFoolScore: number;
   avgSlopPer1k: number;
   avgStylometricDistance: number;
+  avgRubricScore?: number;
   verbatimFlaggedCount: number;
   fidelityPassRate?: number;
+}
+
+export interface ObservationRecord {
+  id: string;
+  styleId: string;
+  draftId?: string;
+  channel: Channel;
+  lang: Lang;
+  originalText: string;
+  finalText: string;
+  diffSummary: string;
+  caughtReasons: string[];
+  processed: boolean;
+  createdAt: number;
+}
+
+export interface CompiledArtifact {
+  id: string;
+  styleId: string;
+  agentName: "writer" | "critic";
+  modelId: string;
+  optimizer: "mipro" | "gepa";
+  instruction: string;
+  demos: Array<{ input: Record<string, unknown>; output: Record<string, unknown> }>;
+  baselineScore: number;
+  compiledScore: number;
+  createdAt: number;
+}
+
+export interface PreferencePair {
+  prompt: string;
+  chosen: string;
+  rejected: string;
+  metadata: {
+    styleId: string;
+    channel: Channel;
+    lang: Lang;
+    source: "observation" | "verify_retry";
+  };
+}
+
+export interface WorkspaceInfo {
+  id: string;
+  name: string;
+  isActive: boolean;
+  createdAt: number;
+}
+
+export interface SavedPromptInfo {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description: string;
+  template: string;
+  defaultChannels: Channel[];
+  isBuiltin: boolean;
+  updatedAt: number;
+}
+
+export interface UsageSummary {
+  days: number;
+  totalCalls: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  estimatedCostUsd: number;
+  byModel: Array<{
+    model: string;
+    calls: number;
+    inputTokens: number;
+    outputTokens: number;
+    estimatedCostUsd: number;
+  }>;
 }

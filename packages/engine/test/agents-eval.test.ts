@@ -98,6 +98,14 @@ function createSmartMockLlm(
         };
       }
 
+      if (kind === "object" && system.includes("channel-specific hooks")) {
+        return {
+          hooks: ["【渠道钩子】先看数据："],
+          closers: ["评论区见。"],
+          toneNotes: "短句直白。",
+        };
+      }
+
       if (kind === "object" && system.includes("Interviewer")) {
         if (system.includes("Questions are disabled") || prompt.includes("FOLLOW-UP ANSWERS")) {
           return {
@@ -186,6 +194,16 @@ function createSmartMockLlm(
         return {
           pickedIndex: opts.foolFirstAttempt ? 99 : 0,
           reason: "Synthetic test judge reason",
+        };
+      }
+
+      if (kind === "object" && system.includes("rubric evaluator")) {
+        return {
+          voiceAuthenticity: 4.5,
+          argumentDepth: 4.5,
+          antiSlopCleanliness: 5.0,
+          channelFit: 4.5,
+          notes: "Good style alignment.",
         };
       }
 

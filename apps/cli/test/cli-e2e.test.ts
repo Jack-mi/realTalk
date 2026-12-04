@@ -2,9 +2,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { MockLlmClient } from "@realtalk/engine";
+import { MockLlmClient, RealTalkStore } from "@realtalk/engine";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/program.js";
+import { startLocalUiServer } from "../src/ui/server.js";
 
 const tempDirs: string[] = [];
 
@@ -34,6 +35,13 @@ function createCliMockLlm() {
             argumentMoves: ["先给结论再拆细节"],
           },
           styleGuideMarkdown: "# Guide\n短句直白，少套话。",
+        };
+      }
+      if (kind === "object" && system.includes("channel-specific hooks")) {
+        return {
+          hooks: ["【渠道钩子】先看数据："],
+          closers: ["评论区见。"],
+          toneNotes: "短句直白。",
         };
       }
       if (kind === "object" && system.includes("Interviewer")) {
@@ -95,6 +103,50 @@ function createCliMockLlm() {
           stance: "工程务实",
           constraints: [],
         };
+      }
+      if (kind === "object" && system.includes("AngleCanvas")) {
+        return {
+          angles: [
+            {
+              id: "ang_1",
+              title: "延迟对比切入",
+              angle: "用 P95 实测反差切入",
+              hook: "别盲目加卡。",
+              outline: ["抛出数据", "拆解调度"],
+              whyItFitsAuthor: "符合工程实证风格",
+            },
+          ],
+        };
+      }
+      if (kind === "object" && system.includes("refining an existing draft")) {
+        return {
+          rawText: "直接看实测：异步调度上线后 P95 延迟从 120ms 降到 18ms，已稳定运行 14 天。",
+        };
+      }
+      if (kind === "object" && system.includes("editorial taste distillation")) {
+        return {
+          rules: [
+            {
+              priority: "P1",
+              rule: "结尾保留真实运行天数",
+              rationale: "用户定稿补了运行天数",
+              avoidLexicon: [],
+              preferLexicon: ["稳定运行"],
+            },
+          ],
+        };
+      }
+      if (kind === "object" && system.includes("rubric evaluator")) {
+        return {
+          voiceAuthenticity: 4.5,
+          argumentDepth: 4.5,
+          antiSlopCleanliness: 5,
+          channelFit: 4.5,
+          notes: "Solid match.",
+        };
+      }
+      if (kind === "text" && system.includes("helpful AI writer")) {
+        return "总而言之，在当今快速发展时代，范式转移赋能了千行百业，值得关注的是，范式转移正在重塑格局。";
       }
       return "默认改写结果。";
     },
@@ -283,6 +335,89 @@ describe("CLI end-to-end (--json + stdin + temp SQLite)", () => {
     const evalRun = await execInProcess(["eval", "run", "demo", "--baseline"], { dataDir, llm });
     expect(evalRun.code).toBe(0);
     expect(evalRun.json.realTalkAvgFoolScore).toBe(1);
+
+    // 7b. M3-M5 CLI commands: workspace, prompt, usage, refine, learn, versions/rollback, eval history, antislop mine, export preferences
+    const wsCreate = await execInProcess(["workspace", "create", "Work B", "--id", "work-b"], {
+      dataDir,
+      llm,
+    });
+    expect(wsCreate.code).toBe(0);
+    const promptList = await execInProcess(["prompt", "list"], { dataDir, llm });
+    expect(promptList.json.prompts.length).toBeGreaterThanOrEqual(4);
+
+    const refineRes = await execInProcess(
+      ["refine", sessionId, "加上运行 14 天数字", "-c", "wechat"],
+      { dataDir, llm },
+    );
+    expect(refineRes.code).toBe(0);
+    expect(refineRes.json.formatted.rawText).toContain("14 天");
+
+    const obsRes = await execInProcess(["learn", "record", "--draft", refineRes.json.id], {
+      dataDir,
+      llm,
+      stdinText: `${refineRes.json.formatted.rawText}\n\n补充：实测稳定运行 14 天。`,
+    });
+    expect(obsRes.code).toBe(0);
+
+    const improveRes = await execInProcess(["learn", "improve", "demo"], { dataDir, llm });
+    expect(improveRes.code).toBe(0);
+    expect(improveRes.json.profile.version).toBe(2);
+
+    const pendingRuleId = improveRes.json.newRules[0].id as string;
+    const approveRes = await execInProcess(["learn", "approve", "demo", pendingRuleId], {
+      dataDir,
+      llm,
+    });
+    expect(approveRes.code).toBe(0);
+
+    const versionsRes = await execInProcess(["style", "versions", "demo"], { dataDir, llm });
+    expect(versionsRes.json.versions.length).toBeGreaterThanOrEqual(3);
+
+    const rollbackRes = await execInProcess(["style", "rollback", "demo", "--to", "1"], {
+      dataDir,
+      llm,
+    });
+    expect(rollbackRes.code).toBe(0);
+    expect(rollbackRes.json.version).toBe(1);
+
+    const evalHist = await execInProcess(["eval", "history", "demo"], { dataDir, llm });
+    expect(evalHist.code).toBe(0);
+    expect(evalHist.json.history).toHaveLength(1);
+
+    const mineRes = await execInProcess(["antislop", "mine", "--ref", corpusDir, "-l", "zh"], {
+      dataDir,
+      llm,
+    });
+    expect(mineRes.code).toBe(0);
+    expect(mineRes.json.candidates.length).toBeGreaterThan(0);
+
+    const dpoOut = join(work, "dpo.jsonl");
+    const exportRes = await execInProcess(["export", "preferences", "demo", "--out", dpoOut], {
+      dataDir,
+      llm,
+    });
+    expect(exportRes.code).toBe(0);
+    expect(exportRes.json.count).toBeGreaterThanOrEqual(1);
+
+    const usageRes = await execInProcess(["usage"], { dataDir, llm });
+    expect(usageRes.code).toBe(0);
+
+    // 7c. Local UI loopback server
+    const uiStore = new RealTalkStore(join(dataDir, "realtalk.db"));
+    const uiHandle = await startLocalUiServer({ store: uiStore, port: 0 });
+    try {
+      const htmlRes = await fetch(uiHandle.url);
+      expect(htmlRes.status).toBe(200);
+      expect(await htmlRes.text()).toContain("realTalk · Local Editorial Studio");
+
+      const stateRes = await fetch(`${uiHandle.url}/ui-api/state?styleId=demo`);
+      expect(stateRes.status).toBe(200);
+      const stateJson = (await stateRes.json()) as { styles: unknown[] };
+      expect(stateJson.styles.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await uiHandle.close();
+      uiStore.close();
+    }
 
     // 8. Error payload on missing style
     const missingErr = await execInProcess(["style", "show", "non-existent"], { dataDir, llm });

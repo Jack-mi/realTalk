@@ -49,6 +49,7 @@ export interface EffectiveRoles {
   writer: ModelBinding & { resolvedFamily: ModelFamily };
   fast: ModelBinding & { resolvedFamily: ModelFamily };
   judge: ModelBinding & { resolvedFamily: ModelFamily };
+  judgeSecondary?: ModelBinding & { resolvedFamily: ModelFamily };
   judgeSameFamily: boolean;
 }
 
@@ -58,18 +59,32 @@ export function resolveEffectiveRoles(config: RealTalkConfig): EffectiveRoles {
   const fastFamily = inferModelFamily(fastBinding.model, fastBinding.family);
   const judgeBinding = config.roles.judge ?? config.roles.writer;
   const judgeFamily = inferModelFamily(judgeBinding.model, judgeBinding.family);
+  const judgeSecondaryBinding = config.roles.judgeSecondary;
+  const judgeSecondaryFamily = judgeSecondaryBinding
+    ? inferModelFamily(judgeSecondaryBinding.model, judgeSecondaryBinding.family)
+    : undefined;
 
-  const judgeSameFamily =
-    judgeFamily === "unknown" || writerFamily === "unknown"
-      ? judgeBinding.provider === config.roles.writer.provider &&
-        judgeBinding.model === config.roles.writer.model
-      : judgeFamily === writerFamily || judgeFamily === fastFamily;
+  const isSameAsWriterOrFast = (binding: ModelBinding, fam: ModelFamily): boolean =>
+    fam === "unknown" || writerFamily === "unknown"
+      ? binding.provider === config.roles.writer.provider &&
+        binding.model === config.roles.writer.model
+      : fam === writerFamily || fam === fastFamily;
+
+  const primarySame = isSameAsWriterOrFast(judgeBinding, judgeFamily);
+  const secondarySame =
+    judgeSecondaryBinding && judgeSecondaryFamily
+      ? isSameAsWriterOrFast(judgeSecondaryBinding, judgeSecondaryFamily)
+      : false;
 
   return {
     writer: { ...config.roles.writer, resolvedFamily: writerFamily },
     fast: { ...fastBinding, resolvedFamily: fastFamily },
     judge: { ...judgeBinding, resolvedFamily: judgeFamily },
-    judgeSameFamily,
+    judgeSecondary:
+      judgeSecondaryBinding && judgeSecondaryFamily
+        ? { ...judgeSecondaryBinding, resolvedFamily: judgeSecondaryFamily }
+        : undefined,
+    judgeSameFamily: primarySame || secondarySame,
   };
 }
 
@@ -171,15 +186,10 @@ export function loadConfig(options: LoadConfigOptions = {}): RealTalkConfig {
     merged.dataDir = env.REALTALK_HOME;
   }
 
-  // Auto-wire common API keys if user hasn't declared providers explicitly
+  // Auto-wire supported API keys (openai / google-gemini / openrouter) if providers are not explicitly set
   const providers = (merged.providers ?? {}) as Record<string, unknown>;
   if (Object.keys(providers).length === 0) {
-    if (env.ANTHROPIC_API_KEY) {
-      providers.anthropic = { type: "anthropic", apiKeyEnv: "ANTHROPIC_API_KEY" };
-      merged.roles = deepMergeConfig((merged.roles as Record<string, unknown>) ?? {}, {
-        writer: { provider: "anthropic", model: "claude-sonnet-4-5" },
-      });
-    } else if (env.OPENAI_API_KEY) {
+    if (env.OPENAI_API_KEY) {
       providers.openai = { type: "openai", apiKeyEnv: "OPENAI_API_KEY" };
       merged.roles = deepMergeConfig((merged.roles as Record<string, unknown>) ?? {}, {
         writer: { provider: "openai", model: "gpt-4.1" },
@@ -192,7 +202,7 @@ export function loadConfig(options: LoadConfigOptions = {}): RealTalkConfig {
       });
     } else if (env.OPENROUTER_API_KEY) {
       providers.openrouter = {
-        type: "openai-compatible",
+        type: "openrouter",
         apiKeyEnv: "OPENROUTER_API_KEY",
         baseUrl: "https://openrouter.ai/api/v1",
       };

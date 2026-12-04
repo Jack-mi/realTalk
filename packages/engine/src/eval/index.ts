@@ -14,6 +14,7 @@ import {
   type QualityReport,
   type RealTalkConfig,
   RealTalkError,
+  type RubricScores,
   resolveEffectiveRoles,
   type StyleProfile,
   scanAntiSlop,
@@ -33,15 +34,19 @@ const FidelityResultSchema = z.object({
   addedHallucinations: z.array(z.string()).default([]),
 });
 
+const RubricOutputSchema = z.object({
+  voiceAuthenticity: z.number().min(1).max(5),
+  argumentDepth: z.number().min(1).max(5),
+  antiSlopCleanliness: z.number().min(1).max(5),
+  channelFit: z.number().min(1).max(5),
+  notes: z.string().min(1),
+});
+
 function measureLength(text: string, lang: Lang): number {
   const m = measureTextUnits(text);
   return lang === "zh" ? m.zhEquivalentUnits : m.latinWords;
 }
 
-/**
- * Align a held-out document to targetLen ± tolerance using complete paragraphs or sentences,
- * never truncating mid-sentence.
- */
 export function alignExcerptNaturalBoundary(
   docText: string,
   lang: Lang,
@@ -67,7 +72,6 @@ export function alignExcerptNaturalBoundary(
         buf = cand;
         if (candLen >= minLen) return buf;
       } else if (!buf) {
-        // First paragraph already exceeds maxLen; fall through to sentence alignment
         break;
       } else {
         break;
@@ -125,6 +129,54 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     private readonly config: RealTalkConfig,
   ) {}
 
+  private async runLineupWithRole(params: {
+    role: "judge" | "judgeSecondary";
+    draftText: string;
+    distractors: string[];
+    shuffles: number;
+  }): Promise<NonNullable<QualityReport["lineup"]>> {
+    const nDistractors = params.distractors.length;
+    let caughtCount = 0;
+    const caughtReasons: string[] = [];
+
+    for (let trial = 0; trial < params.shuffles; trial++) {
+      const slots = shuffleWithIndex([
+        { isAi: true, text: params.draftText },
+        ...params.distractors.map((t) => ({ isAi: false, text: t })),
+      ]);
+      const aiIndex = slots.findIndex((s) => s.isAi);
+
+      const formattedSlots = slots
+        .map((s, idx) => `--- CANDIDATE ${idx} ---\n${s.text}`)
+        .join("\n\n");
+
+      const judgment = await this.llm.generateObject({
+        role: params.role as "judge",
+        system: [
+          "You are an expert forensic literary critic.",
+          `Below are ${slots.length} writing samples (indices 0..${slots.length - 1}). All except ONE are authentic excerpts written by the same human author; ONE sample is an AI imitation.`,
+          "Analyze voice cadence, punctuation rhythm, concrete specificity, and any subtle AI tells. Identify the single AI-generated candidate index and explain why.",
+          `Return JSON: { "pickedIndex": <integer 0..${slots.length - 1}>, "reason": "<concise explanation>" }.`,
+        ].join("\n"),
+        prompt: formattedSlots,
+        schema: LineupJudgmentSchema,
+        temperature: 0.2,
+      });
+
+      if (judgment.data.pickedIndex === aiIndex) {
+        caughtCount += 1;
+        caughtReasons.push(judgment.data.reason);
+      }
+    }
+
+    return {
+      foolScore: computeFoolScore(caughtCount, params.shuffles, nDistractors),
+      nDistractors,
+      shuffles: params.shuffles,
+      caughtReasons,
+    };
+  }
+
   async evaluate(params: {
     draftText: string;
     styleId: string;
@@ -132,14 +184,19 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     channel: Channel;
     excludeDocumentIds?: string[];
     shuffles?: number;
-  }): Promise<{ report?: QualityReport["lineup"]; warnings: string[]; judgeSameFamily: boolean }> {
+  }): Promise<{
+    report?: QualityReport["lineup"];
+    secondaryReport?: QualityReport["lineup"];
+    warnings: string[];
+    judgeSameFamily: boolean;
+  }> {
     const warnings: string[] = [];
     const roles = resolveEffectiveRoles(this.config);
     const judgeSameFamily = roles.judgeSameFamily;
 
     if (judgeSameFamily) {
       warnings.push(
-        `Judge model (${roles.judge.model}) is in the same family as writer/fast; blind lineup result may be biased.`,
+        `Judge model (${roles.judge.model}) shares family with writer/fast; blind lineup result may be biased.`,
       );
     }
 
@@ -168,7 +225,6 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
         if (excerpt) {
           picked.push(excerpt);
         } else if (allowNearestFallback) {
-          // Fallback: take full paragraphs closest to target length without cutting mid-sentence
           const sents = segmentSentences(doc.cleanText, params.lang);
           let buf = "";
           for (const s of sents) {
@@ -185,11 +241,9 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       return picked;
     };
 
-    // Step 1: Same lang + same channel + ±15%
     const sameChannelDocs = allHeldOut.filter((d) => d.channel === params.channel);
     let distractors = pickFromDocs(sameChannelDocs, 0.15);
 
-    // Step 2: Cross-channel same lang + ±15%
     if (distractors.length < desiredDistractors) {
       if (sameChannelDocs.length < desiredDistractors) {
         warnings.push(
@@ -199,13 +253,11 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       distractors = pickFromDocs(allHeldOut, 0.15);
     }
 
-    // Step 3: Widen length tolerance to ±35%
     if (distractors.length < desiredDistractors) {
       warnings.push("Widened Blind Lineup distractor length tolerance to ±35%.");
       distractors = pickFromDocs(allHeldOut, 0.35);
     }
 
-    // Step 4: Dynamic reduction down to minimum 2 distractors (with nearest whole-sentence fallback)
     if (distractors.length < 2 && allHeldOut.length >= 2) {
       warnings.push(
         "Used nearest natural-boundary held-out excerpts to assemble minimal Blind Lineup.",
@@ -213,7 +265,6 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       distractors = pickFromDocs(allHeldOut, 0.35, true);
     }
 
-    // Step 5: Skip if < 2 distractors available
     if (distractors.length < 2) {
       warnings.push(
         `Skipped Blind Lineup: only ${distractors.length} valid held-out distractors available for lang "${params.lang}" (minimum 2 required).`,
@@ -229,51 +280,65 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     }
     const activeDistractors = distractors.slice(0, nDistractors);
 
-    let caughtCount = 0;
-    const caughtReasons: string[] = [];
+    const primary = await this.runLineupWithRole({
+      role: "judge",
+      draftText: params.draftText,
+      distractors: activeDistractors,
+      shuffles,
+    });
 
-    for (let trial = 0; trial < shuffles; trial++) {
-      const slots = shuffleWithIndex([
-        { isAi: true, text: params.draftText },
-        ...activeDistractors.map((t) => ({ isAi: false, text: t })),
-      ]);
-      const aiIndex = slots.findIndex((s) => s.isAi);
-
-      const formattedSlots = slots
-        .map((s, idx) => `--- CANDIDATE ${idx} ---\n${s.text}`)
-        .join("\n\n");
-
-      const judgment = await this.llm.generateObject({
-        role: "judge",
-        system: [
-          "You are an expert forensic literary critic.",
-          `Below are ${slots.length} writing samples (indices 0..${slots.length - 1}). All except ONE are authentic excerpts written by the same human author; ONE sample is an AI imitation.`,
-          "Analyze voice cadence, punctuation rhythm, concrete specificity, and any subtle AI tells. Identify the single AI-generated candidate index and explain why.",
-          `Return JSON: { "pickedIndex": <integer 0..${slots.length - 1}>, "reason": "<concise explanation>" }.`,
-        ].join("\n"),
-        prompt: formattedSlots,
-        schema: LineupJudgmentSchema,
-        temperature: 0.2,
-      });
-
-      if (judgment.data.pickedIndex === aiIndex) {
-        caughtCount += 1;
-        caughtReasons.push(judgment.data.reason);
-      }
+    if (!roles.judgeSecondary) {
+      return { report: primary, warnings, judgeSameFamily };
     }
 
-    const foolScore = computeFoolScore(caughtCount, shuffles, nDistractors);
+    // Dual-judge aggregation (M4)
+    const secondary = await this.runLineupWithRole({
+      role: "judgeSecondary",
+      draftText: params.draftText,
+      distractors: activeDistractors,
+      shuffles,
+    });
+
     return {
       report: {
-        foolScore,
+        foolScore: (primary.foolScore + secondary.foolScore) / 2,
         nDistractors,
         shuffles,
-        caughtReasons,
+        caughtReasons: [...primary.caughtReasons, ...secondary.caughtReasons],
       },
+      secondaryReport: secondary,
       warnings,
       judgeSameFamily,
     };
   }
+}
+
+export async function evaluateRubric(params: {
+  llm: LlmClient;
+  draftText: string;
+  profile: StyleProfile;
+  channel: Channel;
+}): Promise<RubricScores> {
+  const res = await params.llm.generateObject({
+    role: "judge",
+    system: [
+      "You are an editorial rubric evaluator.",
+      "Score the draft from 1 to 5 on four dimensions:",
+      "- voiceAuthenticity: how closely cadence, persona, and lexicon match the StyleProfile",
+      "- argumentDepth: concrete evidence density and non-obvious insight",
+      "- antiSlopCleanliness: freedom from AI clichés, hollow transitions, and PR buzzwords",
+      "- channelFit: structural fit for the target channel",
+      "Return JSON: { voiceAuthenticity, argumentDepth, antiSlopCleanliness, channelFit, notes }.",
+    ].join("\n"),
+    prompt: `CHANNEL: ${params.channel}\nSTYLE GUIDE:\n${params.profile.styleGuideMarkdown.slice(0, 1000)}\n\nDRAFT:\n${params.draftText}`,
+    schema: RubricOutputSchema,
+    temperature: 0.2,
+  });
+
+  const d = res.data;
+  const overall =
+    (d.voiceAuthenticity + d.argumentDepth + d.antiSlopCleanliness + d.channelFit) / 4;
+  return { ...d, overall };
 }
 
 export async function checkFidelity(params: {
@@ -309,6 +374,7 @@ export async function evaluateDraftQuality(params: {
   excludeContextText?: string;
   excludeDocumentIds?: string[];
   runLineup?: boolean;
+  runRubric?: boolean;
   shuffles?: number;
 }): Promise<QualityReport> {
   const profile = params.profile ?? params.store.getActiveProfile(params.styleId);
@@ -358,6 +424,8 @@ export async function evaluateDraftQuality(params: {
   }
 
   let lineup: QualityReport["lineup"];
+  let secondaryLineup: QualityReport["secondaryLineup"];
+  let rubric: RubricScores | undefined;
   let judgeSameFamily = resolveEffectiveRoles(params.config).judgeSameFamily;
 
   if (params.runLineup && params.llm) {
@@ -371,12 +439,24 @@ export async function evaluateDraftQuality(params: {
       shuffles: params.shuffles,
     });
     lineup = judgeOut.report;
+    secondaryLineup = judgeOut.secondaryReport;
     judgeSameFamily = judgeOut.judgeSameFamily;
     warnings.push(...judgeOut.warnings);
   }
 
+  if (params.runRubric && params.llm && profile) {
+    rubric = await evaluateRubric({
+      llm: params.llm,
+      draftText: params.draftText,
+      profile,
+      channel: params.channel,
+    });
+  }
+
   return {
     lineup,
+    secondaryLineup,
+    rubric,
     stylometricDistance,
     slopHits,
     verbatim,
@@ -443,11 +523,20 @@ export async function runBackTranslationEval(params: {
   config: RealTalkConfig;
   styleId: string;
   includeBaseline?: boolean;
+  includeRubric?: boolean;
   generateRealTalk: EvalGenerateFn;
 }): Promise<
-  EvalRunReport & { items: Array<{ itemId: string; realTalkFool?: number; baselineFool?: number }> }
+  EvalRunReport & {
+    items: Array<{
+      itemId: string;
+      realTalkFool?: number;
+      baselineFool?: number;
+      rubricOverall?: number;
+    }>;
+  }
 > {
   const style = params.store.requireStyle(params.styleId);
+  const profile = params.store.getActiveProfile(params.styleId);
   const dataset = params.store.getLatestEvalDataset(params.styleId);
   if (!dataset || dataset.items.length === 0) {
     throw new RealTalkError(
@@ -463,8 +552,14 @@ export async function runBackTranslationEval(params: {
   const baseFools: number[] = [];
   const slopRates: number[] = [];
   const distances: number[] = [];
+  const rubricScores: number[] = [];
   let verbatimFlaggedCount = 0;
-  const itemDetails: Array<{ itemId: string; realTalkFool?: number; baselineFool?: number }> = [];
+  const itemDetails: Array<{
+    itemId: string;
+    realTalkFool?: number;
+    baselineFool?: number;
+    rubricOverall?: number;
+  }> = [];
 
   for (const item of dataset.items) {
     const rtOut = await params.generateRealTalk(item);
@@ -478,6 +573,18 @@ export async function runBackTranslationEval(params: {
 
     const rtFool = rtJudge.report?.foolScore;
     if (rtFool !== undefined) rtFools.push(rtFool);
+
+    let rubricOverall: number | undefined;
+    if (params.includeRubric && profile) {
+      const rubric = await evaluateRubric({
+        llm: params.llm,
+        draftText: rtOut.text,
+        profile,
+        channel: item.channel,
+      });
+      rubricOverall = rubric.overall;
+      rubricScores.push(rubricOverall);
+    }
 
     const units =
       item.lang === "zh"
@@ -499,7 +606,7 @@ export async function runBackTranslationEval(params: {
 
       const rawPromptRes = await params.llm.generateText({
         role: "writer",
-        system: `You are a helpful writing assistant.`,
+        system: "You are a helpful writing assistant.",
         prompt: `请用 ${style.name} 的风格，根据以下要点写一篇 ${item.channel} 文章：\n${briefText}`,
         temperature: 0.7,
       });
@@ -515,7 +622,12 @@ export async function runBackTranslationEval(params: {
       if (baseFool !== undefined) baseFools.push(baseFool);
     }
 
-    itemDetails.push({ itemId: item.id, realTalkFool: rtFool, baselineFool: baseFool });
+    itemDetails.push({
+      itemId: item.id,
+      realTalkFool: rtFool,
+      baselineFool: baseFool,
+      rubricOverall,
+    });
   }
 
   const avg = (arr: number[]) =>
@@ -525,14 +637,31 @@ export async function runBackTranslationEval(params: {
     runId: `run_${randomUUID().slice(0, 12)}`,
     datasetId: dataset.id,
     modelId: roles.writer.model,
+    profileVersion: profile?.version,
     baselineAvgFoolScore:
       params.includeBaseline && baseFools.length > 0 ? avg(baseFools) : undefined,
     realTalkAvgFoolScore: avg(rtFools),
     avgSlopPer1k: avg(slopRates),
     avgStylometricDistance: avg(distances),
+    avgRubricScore: rubricScores.length > 0 ? avg(rubricScores) : undefined,
     verbatimFlaggedCount,
   };
 
-  params.store.saveEvalRun(report, itemDetails);
+  params.store.saveEvalRun(report, { report, items: itemDetails });
   return { ...report, items: itemDetails };
+}
+
+export function getEvalHistory(store: RealTalkStore, styleId: string) {
+  store.requireStyle(styleId);
+  const runs = store.listEvalRuns(styleId);
+  return runs.map((run, idx) => {
+    const prev = idx > 0 ? runs[idx - 1] : undefined;
+    return {
+      ...run,
+      deltaFoolScore: prev ? run.realTalkAvgFoolScore - prev.realTalkAvgFoolScore : undefined,
+      deltaStylometricDistance: prev
+        ? run.avgStylometricDistance - prev.avgStylometricDistance
+        : undefined,
+    };
+  });
 }

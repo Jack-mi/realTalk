@@ -22,18 +22,24 @@ Use `rt` via shell with `--json` whenever the user asks you to write, rewrite, c
 
    ```bash
    rt style create "<Author Name>" --id <styleId> --json
-   rt style add <styleId> --file <dir_or_file> -c <x|newsletter|xiaohongshu|wechat> --json
+   rt style add <styleId> --file <dir_or_file> -c <x|newsletter|xiaohongshu|wechat> --json   # supports .md/.txt/.html/.docx/.pdf
+   rt style add <styleId> --rss <feedUrl> --limit 40 --json
+   rt style add <styleId> --site <siteUrl> --limit 40 --json
    rt style build <styleId> --json
+   rt style reindex <styleId> --json   # optional vector index when embedding provider is configured
+   rt style versions <styleId> --json
+   rt style rollback <styleId> --to <n> --json
    ```
 
-3. **Generate drafts (`needs_input` Agent-to-Agent Loop)**
-   Start an interactive session (or use `--mode instant` for quick drafts):
+3. **Generate drafts (`needs_angle` / `needs_input` Agent-to-Agent Loop)**
+   Start an interactive session (optionally with `--angles`, `--drafts 1..3`, `--prompt-template`, `--attach`), or use `--mode instant`:
 
    ```bash
-   rt write "<prompt>" -s <styleId> -c x wechat --mode interactive --json
+   rt write "<prompt>" -s <styleId> -c x wechat --mode interactive --angles --drafts 2 --json
    ```
 
    - Always pass `--json` so `stdout` is strictly machine-readable JSON (progress logs go to `stderr`).
+   - If `status === "needs_angle"`: ask the user which `angle.id` to pick (or choose the best match), then continue with `rt respond <sessionId> --angle <angleId> --json`.
    - If `status === "needs_input"`:
      - For questions with `target === "agent"`: **silently gather the requested evidence** from the local codebase (`git diff`, `benchmark/*.json`, source files, or test outputs) using your normal workspace tools without bothering the user.
      - For questions with `target === "user"`: ask the user concisely in chat.
@@ -43,6 +49,7 @@ Use `rt` via shell with `--json` whenever the user asks you to write, rewrite, c
        rt respond <sessionId> --answers /tmp/rt-answers.json --json
        ```
      - Or pass `--force` if the user wants to draft immediately without answering follow-ups.
+   - Iterate on any draft with `rt refine <sessionId> "<instruction>" -c <channel> --json` or inspect history via `rt session show <sessionId> --json`.
 
 4. **Rewrite existing draft (`personalize`) & de-slop (`humanize`)**
 
@@ -51,12 +58,27 @@ Use `rt` via shell with `--json` whenever the user asks you to write, rewrite, c
    cat draft.md | rt clean --lang zh --json
    ```
 
-5. **Evaluate quality & run back-translation benchmarks**
+5. **Evaluate quality, learn from edits & optimize ("品味层")**
 
    ```bash
-   rt rate <draft.md> -s <styleId> -c <channel> --json
+   rt rate <draft.md> -s <styleId> -c <channel> --rubric --json
    rt eval build <styleId> --json
-   rt eval run <styleId> --baseline --json
+   rt eval run <styleId> --baseline --rubric --json
+   rt eval history <styleId> --json
+
+   # Diff learning & DSPy/Ax optimization
+   rt learn record <final.md> --draft <draftId> --json
+   rt learn improve <styleId> --json
+   rt learn approve <styleId> <ruleId> --json
+   rt optimize <styleId> --optimizer gepa --agents writer,critic --json
+
+   # Anti-slop mining, preference export, workspaces & local UI
+   rt antislop mine <styleId> --lang zh --json
+   rt export preferences <styleId> --out ./prefs.jsonl --json
+   rt workspace list --json
+   rt prompt list --json
+   rt usage --days 30 --json
+   rt ui --port 4173   # strictly 127.0.0.1 loopback editorial dashboard
    ```
 
 ## Guardrails

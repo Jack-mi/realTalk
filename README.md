@@ -1,80 +1,82 @@
-# realTalk
+# realTalk (`rt`)
 
-**Open-source, agent-native writing harness for imitating a specific author's voice (Chinese & English), aligned with Spiral 4.0's four-layer architecture.**
+An agent-native writing engine and evaluation harness that learns an author's authentic voice across **X**, **Newsletter**, **Xiaohongshu (小红书)**, and **WeChat (微信公众号)** — keeping drafts grounded, bilingual (`zh`/`en`), free of AI slop, and verifiably distinct from generic LLM prose.
 
-> **Current Status**: `v0.1.0` MVP implemented (`@realtalk/core`, `@realtalk/engine`, `apps/cli` + Coding Agent `skills/realtalk/SKILL.md`). _(MCP & REST API are on hold.)_
-
----
-
-## Why realTalk?
-
-Prompting an LLM with _"write like Karpathy"_ or _"模仿某某的口吻"_ fails in two predictable ways:
-
-1. **Post-training convergence ("AI Slop")**: Models collapse to generic polite cadence, cliché transitions (`delve`, `not X, but Y`, `值得注意的是`, `总而言之`), and mechanical punctuation.
-2. **Missing L3 signal**: Style descriptors alone (_"concise, witty, short sentences"_) cannot teach _what angles an author picks, what evidence they demand, or how they structure an argument_.
-
-**realTalk** follows Spiral 4.0's architectural insight — treating AI-assisted voice imitation as a **Writing Harness** with four clean logical layers implemented over a pragmatic 2-package monorepo (`@realtalk/core` + `@realtalk/engine`) and CLI app (`apps/cli`):
-
-| Layer                       | Responsibility                                          | Key Mechanism                                                                                                                                  |
-| :-------------------------- | :------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 Style Engine**         | Corpus hygiene, bilingual stylometry, excerpt retrieval | 4-gate Prose Filter, SimHash clustering + held-out isolation, `Intl.Segmenter` (`zh`/`en`), FTS5 `unicode61` segmented BM25 retrieval          |
-| **L2 Multi-Agent Pipeline** | Evidence gathering, drafting, editing, and cleaning     | `Interviewer` (`needs_input` protocol) → `Writer` → `EditorialCritic` → `TopEditor` → `ChannelFormatter`                                       |
-| **L3 Eval & Taste Layer**   | Measure & compile "taste" across base models            | Self-supervised back-translation eval, cross-family Blind Lineup (`foolScore`), M4 `@ax-llm/ax` compilation & `original → final` diff learning |
-| **L4 Agent-Native Surface** | Seamless invocation by humans and Coding Agents         | CLI (`rt --json` + `stdin`); _(MCP & REST API are on hold)_                                                                                    |
-
-### First-Class Bilingual & Multi-Channel Support
-
-- **Languages**: Equal-footing **Chinese (`zh`)** and **English (`en`)** stylometry, including code-switched AI practitioner prose (mixed English technical terms normalized for sentence length, CJK punctuation rules protecting inline code/numbers, Pangu spacing).
-- **Initial Channels**:
-  - Global: **X (`x`)**, **Newsletter (`newsletter`)**
-  - China: **Xiaohongshu (`xiaohongshu`)**, **WeChat Official Account (`wechat`)**
+> **Current Status**: Full **M0–M5** capabilities implemented across 4 workspace packages (`@realtalk/core`, `@realtalk/engine`, `@realtalk/optimizer`, `@realtalk/preference-export`) + `apps/cli` (`rt`) + Coding Agent skill (`skills/realtalk/SKILL.md`). Direct LLM providers are converged to `openai`, `google-gemini`, and `openrouter`. _(MCP Server and public REST API remain On Hold.)_
 
 ---
 
-## Quickstart (`v0.1.0` CLI)
+## Architecture Overview
+
+| Layer                         | Responsibility                                                                | Key Implementation                                                                                                                                                                                                                                            |
+| ----------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L0 Foundation & Config**    | Schemas, config loading, workspace scoping, model family routing              | `realtalk.config.json` + env auto-wiring (`OPENAI_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`), 3 direct providers (`openai` / `google-gemini` / `openrouter`)                                                                          |
+| **L1 Style Engine**           | Corpus ingestion, bilingual stylometry, hybrid retrieval, profile synthesis   | `.md/.txt/.html/.docx/.pdf`, `--url`, `--rss`, incremental `--site`, 4-gate Prose Filter, SimHash clustering, 20% held-out isolation, Map-Reduce synthesis + `channelOverrides` + `zeroUsageAvoid`, FTS5 BM25 + `sqlite-vec` vector + RRF + MMR               |
+| **L2 Writing & Editing**      | Channel-aware ideation, drafting, voice rewriting, deterministic de-slop      | `AngleCanvas` (`needs_angle`), `Interviewer` (`needs_input`), multi-draft (`--drafts 1..3`), `refineSession`, `VoiceRewriter` + `FidelityChecker`, `EditorialCritic` + `TopEditor`                                                                            |
+| **L3 Eval & Taste Layer**     | Cross-family verification, self-supervised eval, diff learning & optimization | Cross-family Blind Lineup (`foolScore`) + 4-dim Rubric + Verbatim Overlap guard, back-translation eval (`eval history`), `rt learn record/improve/approve`, `@ax-llm/ax` `AxGEPA` / `AxBootstrapFewShot` optimizer, `rt antislop mine`, DPO/ORPO JSONL export |
+| **L4 Agent & Studio Surface** | Human + Coding Agent CLI and local editorial dashboard                        | CLI (`rt --json` + `stdin`), workspaces, saved prompt templates, token/cost tracking (`rt usage`), local loopback editorial dashboard (`rt ui` on `127.0.0.1`) _(MCP & public REST API remain On Hold)_                                                       |
+
+---
+
+## Quick Start
 
 ```bash
 pnpm install
 pnpm build
 pnpm test
-
-# Check local config & model-family routing
-node apps/cli/dist/index.js doctor --json
-
-# Create a style, ingest corpus, and synthesize profile
-node apps/cli/dist/index.js style create "Author Name" --id author
-node apps/cli/dist/index.js style add author --file ./samples -c wechat
-node apps/cli/dist/index.js style build author
-
-# Write, rewrite, clean, and evaluate
-node apps/cli/dist/index.js write "Your topic" -s author -c x wechat --mode interactive --json
-cat draft.md | node apps/cli/dist/index.js clean --lang zh --json
-node apps/cli/dist/index.js eval build author && node apps/cli/dist/index.js eval run author --baseline
 ```
 
-For Coding Agent usage (`Claude Code`, `Cursor`, etc.), see [skills/realtalk/SKILL.md](skills/realtalk/SKILL.md).
+Check environment and provider readiness (reads `OPENAI_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, or `OPENROUTER_API_KEY`, or `~/.realtalk/realtalk.config.json`):
+
+```bash
+rt doctor --json
+```
+
+### Typical Workflow
+
+```bash
+# 1. Create a style and ingest writing samples (local files/dirs/docx/pdf, URLs, RSS, or sitemap)
+rt style create "Simon Willison" --id simon
+rt style add simon --rss https://simonwillison.net/atom/everything/ --limit 42
+rt style build simon
+
+# 2. Generate drafts in a chosen channel (supports --angles, --drafts 1..3, --verify, interactive agent loop)
+rt write "Why local SQLite vector search beats hosted DBs" -s simon -c x --mode instant --verify
+
+# 3. Rewrite an existing draft or strip AI slop deterministically
+rt rewrite draft.md -s simon -c wechat --verify
+cat draft.md | rt clean --lang zh
+
+# 4. Run back-translation held-out eval, record edits, evolve style rules, or optimize prompts
+rt eval build simon --max 10
+rt eval run simon --baseline --rubric
+rt learn record edited.md --draft <draftId>
+rt learn improve simon
+rt optimize simon --optimizer gepa
+
+# 5. Workspaces, saved prompts, usage ledger, anti-slop mining, DPO export & local UI
+rt workspace list
+rt prompt list
+rt usage --days 30
+rt antislop mine simon --lang en
+rt export preferences simon --out prefs.jsonl
+rt ui --port 4173
+```
 
 ---
 
-## Documentation Map
+## Design Documentation & Coding Agent Skill
 
-| Document                                                             | Topic                                                                                                                                                 |
-| :------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [docs/00-analysis.md](docs/00-analysis.md)                           | Core judgment on author voice imitation, 5-repo teardown, clean-room boundary, Spiral alignment gap analysis                                          |
-| [docs/01-architecture.md](docs/01-architecture.md)                   | Four logical layers, acyclic 2-package monorepo, SQLite ER schema & FTS5 DDL, held-out isolation, 3-role cross-family routing                         |
-| [docs/02-style-engine.md](docs/02-style-engine.md)                   | Corpus adapters (`file`/`url`/`rss` with SSRF guard), 4-gate prose filter, full-masking, bilingual stylometry, FTS5 retrieval                         |
-| [docs/03-agents-state-machine.md](docs/03-agents-state-machine.md)   | Agent contracts, linear-default + optional `--verify` state machine, `needs_input` agent-to-agent dispatch, multi-channel campaigns                   |
-| [docs/04-antislop-top-edit.md](docs/04-antislop-top-edit.md)         | Anti-slop rule DSL, built-in `zh`/`en` AI-domain blocklists, baseline-calibrated exemptions, deterministic-first Top-Edit                             |
-| [docs/05-eval-and-optimization.md](docs/05-eval-and-optimization.md) | Blind Lineup (`foolScore`) with fallback tiers, verbatim overlap guard, back-translation eval, M4 Ax compiler & diff learning                         |
-| [docs/06-api-mcp-cli.md](docs/06-api-mcp-cli.md)                     | Spiral 4.0 parity matrix, CLI (`rt`) contract & `--json` payloads, error model _(MCP & REST on hold)_                                                 |
-| [docs/07-interfaces.md](docs/07-interfaces.md)                       | Authoritative TypeScript interfaces across `@realtalk/core` and `@realtalk/engine`                                                                    |
-| [docs/08-channels.md](docs/08-channels.md)                           | Channel specifications for `x` (`twitter-text`), `newsletter`, `xiaohongshu` (grapheme counting), and `wechat`                                        |
-| [docs/09-mvp-plan.md](docs/09-mvp-plan.md)                           | 4-week MVP execution plan: strict scope cuts, weekly DoDs, quantitative acceptance bars, 4-layer test strategy                                        |
-| [docs/10-roadmap.md](docs/10-roadmap.md)                             | Post-MVP roadmap: M3 (Angle Canvas, Saved Prompts, `sqlite-vec`), M4 (Ax taste compiler & diff learning), M5 (slop mining, Web UI, preference export) |
-
----
-
-## License & Acknowledgments
-
-- **License**: [Apache License 2.0](LICENSE)
-- **Clean-room & Attribution**: See [NOTICE](NOTICE) for full attributions and clean-room boundaries across all referenced projects and Spiral 4.0 public specifications.
+- [docs/00-analysis.md](docs/00-analysis.md) — First-principles analysis, why voice imitation fails, design tenets
+- [docs/01-architecture.md](docs/01-architecture.md) — Four-layer architecture, package layout, SQLite schema, cross-family routing
+- [docs/02-style-engine.md](docs/02-style-engine.md) — Corpus hygiene, bilingual stylometry, hybrid retrieval (BM25 + Vector + RRF + MMR)
+- [docs/03-agents-state-machine.md](docs/03-agents-state-machine.md) — Angle Canvas, Interviewer, Writer, VoiceRewriter, EditorialCritic, state machine
+- [docs/04-antislop-top-edit.md](docs/04-antislop-top-edit.md) — Bilingual anti-slop rules & deterministic Top-Edit pipeline
+- [docs/05-eval-and-optimization.md](docs/05-eval-and-optimization.md) — Blind Lineup (`foolScore`), 4-dim rubric, back-translation eval, `@ax-llm/ax` compiler & diff learning
+- [docs/06-api-mcp-cli.md](docs/06-api-mcp-cli.md) — Spiral 4.0 parity matrix, CLI (`rt`) contract & `--json` payloads _(MCP & public REST on hold)_
+- [docs/07-interfaces.md](docs/07-interfaces.md) — End-to-end TypeScript schemas & interfaces
+- [docs/08-channels.md](docs/08-channels.md) — Channel specifications (X, Newsletter, Xiaohongshu, WeChat)
+- [docs/09-mvp-plan.md](docs/09-mvp-plan.md) — Original MVP execution spec & milestone baseline
+- [docs/10-roadmap.md](docs/10-roadmap.md) — M3–M5 feature specifications & implementation status
+- [docs/eval-results.md](docs/eval-results.md) — Live OpenRouter benchmark results against `simonwillison.net`
+- [skills/realtalk/SKILL.md](skills/realtalk/SKILL.md) — Integration guide for Claude Code / Codex / OpenCode / Antigravity

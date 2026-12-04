@@ -181,7 +181,7 @@ describe("config & cross-family inference", () => {
     const cfg = getDefaultConfig("/tmp/rt");
     cfg.providers = {
       openrouter: {
-        type: "openai-compatible",
+        type: "openrouter",
         apiKeyEnv: "OPENROUTER_API_KEY",
         baseUrl: "https://openrouter.ai/api/v1",
       },
@@ -194,6 +194,7 @@ describe("config & cross-family inference", () => {
     expect(roles.judgeSameFamily).toBe(true);
 
     cfg.roles.judge = { provider: "openrouter", model: "google/gemini-2.5-pro" };
+    cfg.roles.judgeSecondary = { provider: "openrouter", model: "openai/gpt-4.1" };
     const crossRoles = resolveEffectiveRoles(cfg);
     expect(crossRoles.judgeSameFamily).toBe(false);
 

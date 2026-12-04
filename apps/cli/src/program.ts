@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import {
   type AttachmentInput,
   type Channel,
@@ -16,19 +16,29 @@ import {
   PersonalizeRequestSchema,
   type RealTalkConfig,
   RealTalkError,
+  RefineRequestSchema,
   type SampleSource,
   SessionRespondRequestSchema,
 } from "@realtalk/core";
 import {
   evaluateDraftQuality,
+  getEvalHistory,
   HttpLlmClient,
+  improveStyleFromObservations,
+  indexStyleEmbeddings,
   ingestSamples,
+  mineAntiSlopRules,
   RealTalkEngine,
   RealTalkStore,
+  recordObservation,
   SqliteRetrievalService,
+  setLearnedRuleStatus,
 } from "@realtalk/engine";
+import { optimizeStyleAgents } from "@realtalk/optimizer";
+import { exportPreferencesJsonl } from "@realtalk/preference-export";
 import { Command } from "commander";
 import { z } from "zod";
+import { startLocalUiServer } from "./ui/server.js";
 
 export interface CliRuntimeDeps {
   cwd?: string;
@@ -63,6 +73,7 @@ function parseChannels(rawChannels: string[]): Channel[] {
 function resolveRuntime(
   globalOpts: { config?: string; dataDir?: string },
   deps: CliRuntimeDeps,
+  operationLabel = "cli",
 ): { config: RealTalkConfig; store: RealTalkStore; llm: LlmClient; engine: RealTalkEngine } {
   const config = loadConfig({
     cwd: deps.cwd,
@@ -72,7 +83,13 @@ function resolveRuntime(
   });
   const dbPath = join(config.dataDir, "realtalk.db");
   const store = new RealTalkStore(dbPath);
-  const llm = deps.llm ?? new HttpLlmClient(config, { env: deps.env });
+  const llm =
+    deps.llm ??
+    new HttpLlmClient(config, {
+      env: deps.env,
+      store,
+      operationLabel,
+    });
   const engine = new RealTalkEngine(store, llm, config);
   return { config, store, llm, engine };
 }
@@ -99,6 +116,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
   };
 
   const withEngine = async (
+    operationLabel: string,
     action: (ctx: {
       config: RealTalkConfig;
       store: RealTalkStore;
@@ -110,7 +128,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
   ) => {
     const globalOpts = program.opts<{ config?: string; dataDir?: string; json?: boolean }>();
     const jsonMode = Boolean(globalOpts.json);
-    const { config, store, llm, engine } = resolveRuntime(globalOpts, deps);
+    const { config, store, llm, engine } = resolveRuntime(globalOpts, deps, operationLabel);
     const progress = (msg: string) => {
       if (!jsonMode) {
         writeErr(`[realtalk] ${msg}\n`);
@@ -139,6 +157,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
       const health = checkConfigHealth(config, deps.env);
       const payload = {
         ...health,
+        supportedProviders: ["openai", "google-gemini", "openrouter"],
         supportedChannels: ["x", "newsletter", "xiaohongshu", "wechat"],
         supportedLanguages: ["zh", "en"],
       };
@@ -150,9 +169,14 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           `Data dir: ${health.dataDir}`,
           `Writer: ${health.roles.writer.provider}/${health.roles.writer.model} (${health.roles.writer.resolvedFamily})`,
           `Judge: ${health.roles.judge.provider}/${health.roles.judge.model} (${health.roles.judge.resolvedFamily}) [cross-family: ${health.judgeCrossFamily}]`,
+          health.roles.judgeSecondary
+            ? `Secondary Judge: ${health.roles.judgeSecondary.provider}/${health.roles.judgeSecondary.model} (${health.roles.judgeSecondary.resolvedFamily})`
+            : undefined,
           ...health.warnings.map((w) => `WARN: ${w}`),
           ...health.errors.map((e) => `ERROR: ${e}`),
-        ].join("\n"),
+        ]
+          .filter(Boolean)
+          .join("\n"),
       );
       if (!health.ok) {
         deps.onExitCode?.(1);
@@ -167,9 +191,15 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .description("Create a new style")
     .option("--id <slug>", "Explicit URL-safe style slug")
     .option("--self", "Mark as self voice", false)
-    .action(async (name: string, opts: { id?: string; self?: boolean }) => {
-      await withEngine(async ({ store, json }) => {
-        const created = store.createStyle({ id: opts.id, name, isSelf: opts.self });
+    .option("--workspace <workspaceId>", "Target workspace ID")
+    .action(async (name: string, opts: { id?: string; self?: boolean; workspace?: string }) => {
+      await withEngine("style:create", async ({ store, json }) => {
+        const created = store.createStyle({
+          id: opts.id,
+          name,
+          isSelf: opts.self,
+          workspaceId: opts.workspace,
+        });
         outputResult(
           json,
           created,
@@ -181,14 +211,16 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
   styleCmd
     .command("list")
     .description("List configured styles")
-    .action(async () => {
-      await withEngine(async ({ store, json }) => {
-        const list = store.listStyles().map((s) => {
+    .option("--workspace <workspaceId>", "Filter by workspace")
+    .action(async (opts: { workspace?: string }) => {
+      await withEngine("style:list", async ({ store, json }) => {
+        const list = store.listStyles(opts.workspace).map((s) => {
           const docs = store.listDocuments(s.id);
           const profile = store.getActiveProfile(s.id);
           return {
             id: s.id,
             name: s.name,
+            workspaceId: s.workspaceId,
             isSelf: Boolean(s.isSelf),
             languages: profile?.languages ?? [...new Set(docs.map((d) => d.lang))],
             corpusDocs: docs.filter((d) => d.isHeldOut === 0).length,
@@ -215,7 +247,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .command("show <styleId>")
     .description("Show style corpus breakdown and active StyleProfile")
     .action(async (styleId: string) => {
-      await withEngine(async ({ store, json }) => {
+      await withEngine("style:show", async ({ store, json }) => {
         const style = store.requireStyle(styleId);
         const docs = store.listDocuments(styleId);
         const profile = store.getActiveProfile(styleId);
@@ -243,11 +275,14 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
 
   styleCmd
     .command("add <styleId>")
-    .description("Ingest corpus samples from files/directories, URLs, or RSS feeds")
-    .option("-f, --file <paths...>", "Files or directories (.md, .txt, .html)")
+    .description(
+      "Ingest corpus samples from files (.md/.txt/.html/.docx/.pdf), URLs, RSS, or --site",
+    )
+    .option("-f, --file <paths...>", "Files or directories")
     .option("-u, --url <urls...>", "Public article URLs (SSRF-guarded)")
     .option("--rss <feedUrl>", "RSS/Atom feed URL")
-    .option("--limit <n>", "Max RSS items to ingest", (v) => Number.parseInt(v, 10))
+    .option("--site <siteUrl>", "Incremental site/sitemap crawler URL (SSRF-guarded)")
+    .option("--limit <n>", "Max RSS/site items to ingest", (v) => Number.parseInt(v, 10))
     .option("-c, --channel <channel>", "Channel tag (x, newsletter, xiaohongshu, wechat)")
     .action(
       async (
@@ -256,11 +291,12 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           file?: string[];
           url?: string[];
           rss?: string;
+          site?: string;
           limit?: number;
           channel?: string;
         },
       ) => {
-        await withEngine(async ({ config, store, json }) => {
+        await withEngine("style:add", async ({ config, store, json }) => {
           const channel = opts.channel ? ChannelSchema.parse(opts.channel) : undefined;
           const sources: SampleSource[] = [];
           for (const p of opts.file ?? []) sources.push({ kind: "file", path: p, channel });
@@ -268,10 +304,13 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           if (opts.rss) {
             sources.push({ kind: "rss", feedUrl: opts.rss, limit: opts.limit, channel });
           }
+          if (opts.site) {
+            sources.push({ kind: "site", url: opts.site, limit: opts.limit, channel });
+          }
           if (sources.length === 0) {
             throw new RealTalkError(
               "VALIDATION_ERROR",
-              "Specify at least one --file, --url, or --rss input source",
+              "Specify at least one --file, --url, --rss, or --site input source",
             );
           }
           const report = await ingestSamples(store, styleId, sources, {
@@ -290,12 +329,172 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .command("build <styleId>")
     .description("Synthesize or refresh the active StyleProfile from training corpus")
     .action(async (styleId: string) => {
-      await withEngine(async ({ engine, json }) => {
+      await withEngine("style:build", async ({ engine, json }) => {
         const profile = await engine.synthesizeProfile(styleId);
         outputResult(
           json,
           profile,
           `Built profile v${profile.version} for "${profile.id}" (confidence=${profile.provenance.confidence}, docs=${profile.provenance.corpusDocs})`,
+        );
+      });
+    });
+
+  styleCmd
+    .command("reindex <styleId>")
+    .description("Build or update vector embeddings for hybrid retrieval (sqlite-vec)")
+    .option("--model <embeddingModel>", "Override embedding model name")
+    .action(async (styleId: string, opts: { model?: string }) => {
+      await withEngine("style:reindex", async ({ config, store, llm, json }) => {
+        const embModel = opts.model ?? config.embedding?.model ?? "text-embedding-3-small";
+        const res = await indexStyleEmbeddings({
+          store,
+          llm,
+          styleId,
+          embeddingModel: embModel,
+        });
+        outputResult(
+          json,
+          res,
+          `Indexed ${res.indexed} chunk embeddings for "${styleId}" (dims=${res.dimensions}, model=${embModel})`,
+        );
+      });
+    });
+
+  styleCmd
+    .command("versions <styleId>")
+    .description("List historical StyleProfile versions")
+    .action(async (styleId: string) => {
+      await withEngine("style:versions", async ({ store, json }) => {
+        const versions = store.listProfileVersions(styleId).map((v) => ({
+          id: v.id,
+          version: v.version,
+          extractorModel: v.extractorModel,
+          createdAt: v.createdAt,
+          learnedRulesCount: v.profile.learnedRules?.length ?? 0,
+        }));
+        outputResult(
+          json,
+          { versions },
+          versions
+            .map(
+              (v) =>
+                `v${v.version}\t${v.id}\tmodel=${v.extractorModel}\trules=${v.learnedRulesCount}`,
+            )
+            .join("\n"),
+        );
+      });
+    });
+
+  styleCmd
+    .command("rollback <styleId>")
+    .description("Rollback active StyleProfile to a previous version")
+    .option("--to <n>", "Target version number", (v) => Number.parseInt(v, 10))
+    .action(async (styleId: string, opts: { to?: number }) => {
+      await withEngine("style:rollback", async ({ store, json }) => {
+        const rolled = store.rollbackProfile(styleId, opts.to);
+        outputResult(json, rolled, `Rolled back "${styleId}" active profile to v${rolled.version}`);
+      });
+    });
+
+  // rt workspace ...
+  const wsCmd = program.command("workspace").description("Manage isolated workspaces");
+  wsCmd
+    .command("list")
+    .description("List all workspaces")
+    .action(async () => {
+      await withEngine("workspace:list", async ({ store, json }) => {
+        const workspaces = store.listWorkspaces();
+        outputResult(
+          json,
+          { workspaces },
+          workspaces.map((w) => `${w.isActive ? "*" : " "} ${w.id}\t${w.name}`).join("\n"),
+        );
+      });
+    });
+
+  wsCmd
+    .command("create <name>")
+    .option("--id <slug>", "Workspace ID")
+    .action(async (name: string, opts: { id?: string }) => {
+      await withEngine("workspace:create", async ({ store, json }) => {
+        const ws = store.createWorkspace({ id: opts.id, name });
+        outputResult(json, ws, `Created workspace "${ws.id}" (${ws.name})`);
+      });
+    });
+
+  wsCmd.command("use <workspaceId>").action(async (workspaceId: string) => {
+    await withEngine("workspace:use", async ({ store, json }) => {
+      const ws = store.useWorkspace(workspaceId);
+      outputResult(json, ws, `Switched active workspace to "${ws.id}"`);
+    });
+  });
+
+  // rt prompt ...
+  const promptCmd = program
+    .command("prompt")
+    .description("Manage saved AI-vertical prompt templates");
+  promptCmd
+    .command("list")
+    .option("--workspace <workspaceId>", "Workspace ID")
+    .action(async (opts: { workspace?: string }) => {
+      await withEngine("prompt:list", async ({ store, json }) => {
+        const prompts = store.listSavedPrompts(opts.workspace);
+        outputResult(
+          json,
+          { prompts },
+          prompts
+            .map((p) => `${p.name}\t[${p.isBuiltin ? "builtin" : "custom"}]\t${p.description}`)
+            .join("\n"),
+        );
+      });
+    });
+
+  promptCmd
+    .command("add <name>")
+    .requiredOption("--template <text>", "Prompt template (supports {{topic}} placeholder)")
+    .option("--desc <description>", "Short description", "Custom prompt template")
+    .option("-c, --channel <channels...>", "Default channels")
+    .action(async (name: string, opts: { template: string; desc: string; channel?: string[] }) => {
+      await withEngine("prompt:add", async ({ store, json }) => {
+        const saved = store.savePrompt({
+          name,
+          description: opts.desc,
+          template: opts.template,
+          defaultChannels: opts.channel ? parseChannels(opts.channel) : undefined,
+        });
+        outputResult(json, saved, `Saved prompt template "${saved.name}"`);
+      });
+    });
+
+  promptCmd.command("remove <name>").action(async (name: string) => {
+    await withEngine("prompt:remove", async ({ store, json }) => {
+      const removed = store.removeSavedPrompt(name);
+      outputResult(
+        json,
+        { removed, name },
+        removed ? `Removed custom prompt "${name}"` : `Custom prompt "${name}" not found`,
+      );
+    });
+  });
+
+  // rt usage
+  program
+    .command("usage")
+    .description("Show local LLM token usage and estimated spend")
+    .option("--days <n>", "Lookback window in days", (v) => Number.parseInt(v, 10), 30)
+    .action(async (opts: { days: number }) => {
+      await withEngine("usage", async ({ store, json }) => {
+        const summary = store.getUsageSummary(opts.days);
+        outputResult(
+          json,
+          summary,
+          [
+            `Usage (last ${summary.days} days): calls=${summary.totalCalls}, input=${summary.totalInputTokens}, output=${summary.totalOutputTokens}, cost=$${summary.estimatedCostUsd.toFixed(4)}`,
+            ...summary.byModel.map(
+              (m) =>
+                `  ${m.model}: calls=${m.calls}, in=${m.inputTokens}, out=${m.outputTokens}, cost=$${m.estimatedCostUsd.toFixed(4)}`,
+            ),
+          ].join("\n"),
         );
       });
     });
@@ -313,8 +512,8 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
         styleId: string,
         opts: { query: string; lang?: string; channel?: string; limit: number },
       ) => {
-        await withEngine(async ({ store, json }) => {
-          const retrieval = new SqliteRetrievalService(store);
+        await withEngine("examples", async ({ config, store, llm, json }) => {
+          const retrieval = new SqliteRetrievalService(store, { llm, config });
           const lang: Lang = opts.lang
             ? LangSchema.parse(opts.lang)
             : /[\p{Script=Han}]/u.test(opts.query)
@@ -356,7 +555,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
         file: string | undefined,
         opts: { lang?: string; channel?: string; style?: string },
       ) => {
-        await withEngine(async ({ engine, json }) => {
+        await withEngine("clean", async ({ engine, json }) => {
           const text = readInputText(file, deps);
           const parsed = HumanizeRequestSchema.parse({
             text,
@@ -382,7 +581,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
         file: string | undefined,
         opts: { style: string; channel: string; verify?: boolean },
       ) => {
-        await withEngine(async ({ engine, json, progress }) => {
+        await withEngine("rewrite", async ({ engine, json, progress }) => {
           const text = readInputText(file, deps);
           const parsed = PersonalizeRequestSchema.parse({
             text,
@@ -407,7 +606,15 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     )
     .option("--mode <mode>", "interactive | instant", "instant")
     .option("--verify", "Run online Blind Lineup verification", false)
-    .option("--force", "Skip interactive interview questions", false)
+    .option("--force", "Skip interactive interview/angle prompts", false)
+    .option("--angles", "Enable Angle Canvas to propose 2-3 editorial angles first", false)
+    .option(
+      "--drafts <n>",
+      "Generate 1-3 candidate drafts per channel",
+      (v) => Number.parseInt(v, 10),
+      1,
+    )
+    .option("--prompt-template <name>", "Expand a saved prompt template before writing")
     .option("--attach <files...>", "Local text/code attachments for grounding")
     .action(
       async (
@@ -418,10 +625,13 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           mode: string;
           verify?: boolean;
           force?: boolean;
+          angles?: boolean;
+          drafts: number;
+          promptTemplate?: string;
           attach?: string[];
         },
       ) => {
-        await withEngine(async ({ engine, json, progress }) => {
+        await withEngine("write", async ({ engine, json, progress }) => {
           const channels = parseChannels(opts.channel);
           const attachments: AttachmentInput[] = (opts.attach ?? []).map((p) => ({
             name: basename(p),
@@ -435,6 +645,9 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
             mode: opts.mode,
             verify: opts.verify,
             force: opts.force,
+            useAngles: opts.angles,
+            numDrafts: opts.drafts,
+            promptTemplate: opts.promptTemplate,
             attachments: attachments.length > 0 ? attachments : undefined,
           });
 
@@ -454,6 +667,18 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
             return;
           }
 
+          if (res.status === "needs_angle") {
+            outputResult(
+              json,
+              res,
+              [
+                `Session ${res.sessionId} generated Angle Canvas:`,
+                ...res.angles.map((a) => `- (${a.id}) ${a.title}: ${a.angle}\n  Hook: ${a.hook}`),
+              ].join("\n"),
+            );
+            return;
+          }
+
           outputResult(
             json,
             res,
@@ -468,54 +693,91 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
   // rt respond
   program
     .command("respond <sessionId>")
-    .description("Submit answers for a needs_input writing session")
+    .description("Submit answers or angle choice for a paused writing session")
     .option(
       "--answers <jsonOrFile>",
       "JSON array of {questionId, answer} or path to JSON file",
       "[]",
     )
+    .option("--angle <angleId>", "Selected AngleOption ID from Angle Canvas")
     .option("--force", "Skip remaining questions and proceed directly to drafting", false)
-    .action(async (sessionId: string, opts: { answers: string; force?: boolean }) => {
-      await withEngine(async ({ engine, json, progress }) => {
-        let rawAnswersJson = opts.answers;
-        if (!rawAnswersJson.trim().startsWith("[")) {
-          rawAnswersJson = readFileSync(rawAnswersJson, "utf8");
-        }
-        const parsedAnswers: InterviewAnswer[] = z
-          .array(InterviewAnswerSchema)
-          .parse(JSON.parse(rawAnswersJson));
-        const req = SessionRespondRequestSchema.parse({
-          sessionId,
-          answers: parsedAnswers,
-          force: opts.force,
-        });
+    .action(
+      async (sessionId: string, opts: { answers: string; angle?: string; force?: boolean }) => {
+        await withEngine("respond", async ({ engine, json, progress }) => {
+          let rawAnswersJson = opts.answers;
+          if (!rawAnswersJson.trim().startsWith("[")) {
+            rawAnswersJson = readFileSync(rawAnswersJson, "utf8");
+          }
+          const parsedAnswers: InterviewAnswer[] = z
+            .array(InterviewAnswerSchema)
+            .parse(JSON.parse(rawAnswersJson));
+          const req = SessionRespondRequestSchema.parse({
+            sessionId,
+            answers: parsedAnswers,
+            selectedAngleId: opts.angle,
+            force: opts.force,
+          });
 
-        const res = await engine.respondSession(req, progress);
-        if (res.status === "needs_input") {
+          const res = await engine.respondSession(req, progress);
+          if (res.status === "needs_input") {
+            outputResult(
+              json,
+              res,
+              res.questions.map((q) => `- [${q.target}] (${q.id}) ${q.text}`).join("\n"),
+            );
+            return;
+          }
+          if (res.status === "needs_angle") {
+            outputResult(
+              json,
+              res,
+              res.angles.map((a) => `- (${a.id}) ${a.title}: ${a.angle}`).join("\n"),
+            );
+            return;
+          }
           outputResult(
             json,
             res,
-            res.questions.map((q) => `- [${q.target}] (${q.id}) ${q.text}`).join("\n"),
+            res.drafts
+              .map((d) => `=== ${d.channel.toUpperCase()} (${d.id}) ===\n${d.formatted.rawText}`)
+              .join("\n\n"),
           );
-          return;
-        }
-        outputResult(
-          json,
-          res,
-          res.drafts
-            .map((d) => `=== ${d.channel.toUpperCase()} (${d.id}) ===\n${d.formatted.rawText}`)
-            .join("\n\n"),
-        );
-      });
-    });
+        });
+      },
+    );
+
+  // rt refine
+  program
+    .command("refine <sessionId> <instruction>")
+    .description("Refine an existing session draft with a targeted instruction (M3)")
+    .option("-c, --channel <channel>", "Target channel to refine")
+    .option("--draft <draftId>", "Specific draft ID to refine")
+    .action(
+      async (
+        sessionId: string,
+        instruction: string,
+        opts: { channel?: string; draft?: string },
+      ) => {
+        await withEngine("refine", async ({ engine, json, progress }) => {
+          const req = RefineRequestSchema.parse({
+            sessionId,
+            instruction,
+            channel: opts.channel,
+            draftId: opts.draft,
+          });
+          const refined = await engine.refineSession(req, progress);
+          outputResult(json, refined, refined.formatted.rawText);
+        });
+      },
+    );
 
   // rt session show
   const sessionCmd = program.command("session").description("Inspect writing sessions");
   sessionCmd
     .command("show <sessionId>")
-    .description("Show session state, questions, and produced drafts")
+    .description("Show session state, questions, angles, and produced drafts")
     .action(async (sessionId: string) => {
-      await withEngine(async ({ store, json }) => {
+      await withEngine("session:show", async ({ store, json }) => {
         const session = store.requireSession(sessionId);
         const drafts = store.listDraftsBySession(sessionId);
         const payload = {
@@ -525,6 +787,11 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           state: session.state,
           interviewRound: session.interviewRound,
           questions: session.questionsJson ? JSON.parse(session.questionsJson) : [],
+          angles: session.anglesJson ? JSON.parse(session.anglesJson) : [],
+          selectedAngleId: session.selectedAngleId ?? null,
+          refinementHistory: session.refinementHistoryJson
+            ? JSON.parse(session.refinementHistoryJson)
+            : [],
           drafts,
         };
         outputResult(
@@ -539,28 +806,30 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
   program
     .command("rate [file]")
     .description(
-      "Score any draft against a style using Blind Lineup, stylometrics, anti-slop, and verbatim guard",
+      "Score any draft against a style using Blind Lineup, Rubric, stylometrics, anti-slop, and verbatim guard",
     )
     .requiredOption("-s, --style <styleId>", "Target style ID")
     .requiredOption("-c, --channel <channel>", "Channel")
     .option("--no-lineup", "Skip LLM Blind Lineup judge")
+    .option("--rubric", "Include 4-dimension Rubric scoring", false)
     .action(
       async (
         file: string | undefined,
-        opts: { style: string; channel: string; lineup: boolean },
+        opts: { style: string; channel: string; lineup: boolean; rubric?: boolean },
       ) => {
-        await withEngine(async ({ config, store, llm, json }) => {
+        await withEngine("rate", async ({ config, store, llm, json }) => {
           const text = readInputText(file, deps);
           const channel = ChannelSchema.parse(opts.channel);
           store.requireStyle(opts.style);
           const report = await evaluateDraftQuality({
             store,
-            llm: opts.lineup ? llm : undefined,
+            llm: opts.lineup || opts.rubric ? llm : undefined,
             config,
             styleId: opts.style,
             draftText: text,
             channel,
             runLineup: opts.lineup,
+            runRubric: opts.rubric,
           });
           outputResult(
             json,
@@ -572,24 +841,27 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
               report.lineup
                 ? `Blind Lineup foolScore: ${report.lineup.foolScore.toFixed(3)} (distractors=${report.lineup.nDistractors}, shuffles=${report.lineup.shuffles})`
                 : "Blind Lineup: skipped",
+              report.rubric
+                ? `Rubric overall: ${report.rubric.overall.toFixed(2)}/5 (${report.rubric.notes})`
+                : undefined,
               ...report.warnings.map((w) => `WARN: ${w}`),
-            ].join("\n"),
+            ]
+              .filter(Boolean)
+              .join("\n"),
           );
         });
       },
     );
 
-  // rt eval build / run
-  const evalCmd = program
-    .command("eval")
-    .description("Build and run back-translation evaluation sets");
+  // rt eval build / run / history
+  const evalCmd = program.command("eval").description("Build, run, and inspect evaluations");
 
   evalCmd
     .command("build <styleId>")
     .description("Extract neutral MasterBriefs from held-out documents")
     .option("--max <n>", "Max held-out items", (v) => Number.parseInt(v, 10), 15)
     .action(async (styleId: string, opts: { max: number }) => {
-      await withEngine(async ({ engine, json }) => {
+      await withEngine("eval:build", async ({ engine, json }) => {
         const res = await engine.buildEvalDataset(styleId, opts.max);
         outputResult(
           json,
@@ -603,9 +875,13 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .command("run <styleId>")
     .description("Run back-translation evaluation on the latest eval dataset")
     .option("--baseline", "Compare against raw zero-shot prompt baseline", false)
-    .action(async (styleId: string, opts: { baseline?: boolean }) => {
-      await withEngine(async ({ engine, json }) => {
-        const report = await engine.runEval(styleId, { includeBaseline: opts.baseline });
+    .option("--rubric", "Score each item with 4-dimension Rubric", false)
+    .action(async (styleId: string, opts: { baseline?: boolean; rubric?: boolean }) => {
+      await withEngine("eval:run", async ({ engine, json }) => {
+        const report = await engine.runEval(styleId, {
+          includeBaseline: opts.baseline,
+          includeRubric: opts.rubric,
+        });
         outputResult(
           json,
           report,
@@ -615,6 +891,9 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
               ? `  Baseline avg foolScore : ${report.baselineAvgFoolScore.toFixed(3)}`
               : undefined,
             `  realTalk avg foolScore : ${report.realTalkAvgFoolScore.toFixed(3)}`,
+            report.avgRubricScore !== undefined
+              ? `  Avg Rubric score       : ${report.avgRubricScore.toFixed(2)}/5`
+              : undefined,
             `  Avg slop / 1k          : ${report.avgSlopPer1k.toFixed(2)}`,
             `  Avg stylometric dist   : ${report.avgStylometricDistance.toFixed(3)}`,
             `  Verbatim flagged count : ${report.verbatimFlaggedCount}`,
@@ -622,6 +901,228 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
             .filter(Boolean)
             .join("\n"),
         );
+      });
+    });
+
+  evalCmd
+    .command("history <styleId>")
+    .description("Show historical eval run trends across model and profile versions (M4)")
+    .action(async (styleId: string) => {
+      await withEngine("eval:history", async ({ store, json }) => {
+        const history = getEvalHistory(store, styleId);
+        outputResult(
+          json,
+          { history },
+          history.length === 0
+            ? "No evaluation runs recorded yet."
+            : history
+                .map(
+                  (h) =>
+                    `${h.runId}\tmodel=${h.modelId}\tprof=v${h.profileVersion ?? "?"}\tfool=${h.realTalkAvgFoolScore.toFixed(3)}\tdist=${h.avgStylometricDistance.toFixed(3)}`,
+                )
+                .join("\n"),
+        );
+      });
+    });
+
+  // rt learn record / improve / approve (M4)
+  const learnCmd = program
+    .command("learn")
+    .description("Double-point observation diff learning loop (M4)");
+
+  learnCmd
+    .command("record [finalFile]")
+    .description("Record final published human edit against an AI draft or original file")
+    .option("--draft <draftId>", "Draft ID produced by realTalk")
+    .option("-s, --style <styleId>", "Style ID (when not using --draft)")
+    .option("-c, --channel <channel>", "Channel (when not using --draft)")
+    .option("--original <file>", "Original draft file (when not using --draft)")
+    .action(
+      async (
+        finalFile: string | undefined,
+        opts: { draft?: string; style?: string; channel?: string; original?: string },
+      ) => {
+        await withEngine("learn:record", async ({ store, json }) => {
+          const finalText = readInputText(finalFile, deps);
+          const originalText = opts.original ? readFileSync(opts.original, "utf8") : undefined;
+          const channel = opts.channel ? ChannelSchema.parse(opts.channel) : undefined;
+          const obs = recordObservation(store, {
+            draftId: opts.draft,
+            styleId: opts.style,
+            channel,
+            originalText,
+            finalText,
+          });
+          outputResult(
+            json,
+            obs,
+            `Recorded observation ${obs.id} for "${obs.styleId}" (${obs.channel}/${obs.lang})`,
+          );
+        });
+      },
+    );
+
+  learnCmd
+    .command("improve <styleId>")
+    .description(
+      "Distill P0/P1/P2 style rules from unprocessed observations into a new profile version",
+    )
+    .option("--auto-approve", "Automatically activate P1/P2 rules as well as P0", false)
+    .action(async (styleId: string, opts: { autoApprove?: boolean }) => {
+      await withEngine("learn:improve", async ({ store, llm, json }) => {
+        const res = await improveStyleFromObservations({
+          store,
+          llm,
+          styleId,
+          autoApprove: opts.autoApprove,
+        });
+        outputResult(
+          json,
+          res,
+          `Updated "${styleId}" to v${res.profile.version} with ${res.newRules.length} new learned rule(s) from ${res.processedObservationIds.length} observation(s).`,
+        );
+      });
+    });
+
+  learnCmd
+    .command("approve <styleId> <ruleId>")
+    .description("Approve or reject a pending P1/P2 learned rule")
+    .option("--reject", "Reject rule instead of approving", false)
+    .action(async (styleId: string, ruleId: string, opts: { reject?: boolean }) => {
+      await withEngine("learn:approve", async ({ store, json }) => {
+        const updated = setLearnedRuleStatus({
+          store,
+          styleId,
+          ruleId,
+          status: opts.reject ? "rejected" : "active",
+        });
+        outputResult(
+          json,
+          updated,
+          `Rule "${ruleId}" marked ${opts.reject ? "rejected" : "active"} (profile v${updated.version}).`,
+        );
+      });
+    });
+
+  // rt optimize (M4 Ax compiler)
+  program
+    .command("optimize <styleId>")
+    .description(
+      "Compile & optimize Writer/Critic prompts for the active model via @ax-llm/ax (M4)",
+    )
+    .option("--optimizer <kind>", "gepa | mipro", "gepa")
+    .option("--agents <list>", "Comma-separated agents (writer,critic)", "writer,critic")
+    .option("--max <n>", "Max eval examples during compilation", (v) => Number.parseInt(v, 10), 6)
+    .action(async (styleId: string, opts: { optimizer: string; agents: string; max: number }) => {
+      await withEngine("optimize", async ({ config, store, llm, json }) => {
+        const optimizer = z.enum(["mipro", "gepa"]).parse(opts.optimizer);
+        const targetAgents = z
+          .array(z.enum(["writer", "critic"]))
+          .min(1)
+          .parse(
+            opts.agents
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean),
+          );
+
+        const res = await optimizeStyleAgents({
+          store,
+          llm,
+          config,
+          styleId,
+          optimizer,
+          targetAgents,
+          maxExamples: opts.max,
+        });
+        outputResult(
+          json,
+          res,
+          res.artifacts
+            .map(
+              (a) =>
+                `Compiled ${a.agentName} (${a.modelId}/${a.optimizer}): baseline=${a.baselineScore.toFixed(3)} -> compiled=${a.compiledScore.toFixed(3)}`,
+            )
+            .join("\n"),
+        );
+      });
+    });
+
+  // rt antislop mine (M5)
+  const antislopCmd = program.command("antislop").description("Anti-slop rule tools");
+  antislopCmd
+    .command("mine")
+    .description("Mine over-represented LLM n-grams compared against human reference corpus (M5)")
+    .requiredOption("--ref <dir>", "Directory of human reference .md/.txt prose")
+    .option("-l, --lang <lang>", "Target language (zh|en)", "zh")
+    .option("--out <file>", "Write candidate AntiSlopRule JSON to file")
+    .action(async (opts: { ref: string; lang: string; out?: string }) => {
+      await withEngine("antislop:mine", async ({ config, llm, json }) => {
+        const lang = LangSchema.parse(opts.lang);
+        const { readdirSync } = await import("node:fs");
+        const refFiles = readdirSync(opts.ref)
+          .filter((f) => f.endsWith(".md") || f.endsWith(".txt"))
+          .map((f) => readFileSync(join(opts.ref, f), "utf8"));
+
+        const res = await mineAntiSlopRules({
+          llm,
+          referenceDocs: refFiles,
+          lang,
+          whitelistTerms: config.antislop?.whitelistTerms,
+        });
+
+        if (opts.out) {
+          mkdirSync(dirname(opts.out), { recursive: true });
+          writeFileSync(opts.out, JSON.stringify(res.candidates, null, 2), "utf8");
+        }
+
+        outputResult(
+          json,
+          res,
+          `Mined ${res.candidates.length} candidate slop rule(s) across ${res.llmSampleCount} LLM samples vs ${res.referenceDocCount} human refs.`,
+        );
+      });
+    });
+
+  // rt export preferences (M5)
+  const exportCmd = program.command("export").description("Export open-source training datasets");
+  exportCmd
+    .command("preferences <styleId>")
+    .description("Export DPO/ORPO/TRL {prompt, chosen, rejected} JSONL pairs (M5)")
+    .option("--out <file>", "Output JSONL path")
+    .action(async (styleId: string, opts: { out?: string }) => {
+      await withEngine("export:preferences", async ({ store, json }) => {
+        const res = exportPreferencesJsonl(store, {
+          styleId,
+          outPath: opts.out,
+        });
+        outputResult(
+          json,
+          res,
+          opts.out ? `Exported ${res.count} preference pairs to ${opts.out}` : res.jsonl.trimEnd(),
+        );
+      });
+    });
+
+  // rt ui (M5 local loopback studio)
+  program
+    .command("ui")
+    .description("Launch local loopback (127.0.0.1) editorial studio dashboard")
+    .option("--port <n>", "Local port", (v) => Number.parseInt(v, 10), 4173)
+    .action(async (opts: { port: number }) => {
+      const globalOpts = program.opts<{ config?: string; dataDir?: string; json?: boolean }>();
+      const { store } = resolveRuntime(globalOpts, deps, "ui");
+      const handle = await startLocalUiServer({ store, port: opts.port });
+      writeOut(`realTalk Local Studio running at ${handle.url} (Ctrl+C to stop)\n`);
+      await new Promise<void>((resolve) => {
+        const shutdown = () => {
+          void handle.close().finally(() => {
+            store.close();
+            resolve();
+          });
+        };
+        process.once("SIGINT", shutdown);
+        process.once("SIGTERM", shutdown);
       });
     });
 
@@ -643,7 +1144,6 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps = {}): Promise
     await program.parseAsync(argv);
     return exitCode;
   } catch (error) {
-    // Commander --help / --version throws CommanderError with exitCode 0
     if (
       error &&
       typeof error === "object" &&

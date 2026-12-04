@@ -40,7 +40,7 @@ flowchart TB
 
 ## 2. 精简 Monorepo 包结构（严控零循环依赖）
 
-为了兼顾「逻辑四层清晰」与「4 周单人 MVP 敏捷交付」，物理工程只拆为 **2 个核心包 + 1 个 CLI 应用**（MCP 与 REST API 当前均已挂起，除非明确要求否则不引入）：
+为了兼顾「逻辑四层清晰」与扩展能力演进，物理工程已落地 **4 个包 + 1 个 CLI 应用**（`packages/core`、`packages/engine`、`packages/optimizer`、`packages/preference-export` + `apps/cli`；MCP 与公共 REST API 当前仍已挂起，除非明确要求否则不引入）：
 
 ```mermaid
 flowchart LR
@@ -62,7 +62,7 @@ flowchart LR
 
 ## 3. SQLite 数据模型（MVP 精简版 + M3/M4 迁移预留）
 
-MVP 单文件数据库默认位于 `~/.realtalk/realtalk.db`（WAL 模式），只建 MVP 真正消费的表（`workspaces`、`saved_prompts`、`observations`、`compiled_artifacts` 延后至 M3/M4 通过 Drizzle migration 增量添加）：
+单文件数据库默认位于 `~/.realtalk/realtalk.db`（WAL 模式），包含核心业务表与 M3–M5 增量演进表（`workspaces`、`saved_prompts`、`usage_logs`、`chunk_embeddings` / `chunks_vec`、`observations`、`compiled_artifacts`）：
 
 ```mermaid
 erDiagram
@@ -196,12 +196,13 @@ MVP 收敛为 **3 个配置角色**（未配置 `fast` / `judge` 时按规则回
 {
   "dataDir": "~/.realtalk",
   "providers": {
-    "anthropic": { "type": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY" },
-    "google": { "type": "google-gemini", "apiKeyEnv": "GOOGLE_API_KEY" }
+    "openrouter": { "type": "openrouter", "apiKeyEnv": "OPENROUTER_API_KEY" },
+    "openai": { "type": "openai", "apiKeyEnv": "OPENAI_API_KEY" },
+    "google": { "type": "google-gemini", "apiKeyEnv": "GEMINI_API_KEY" }
   },
   "roles": {
-    "writer": { "provider": "anthropic", "model": "claude-sonnet-4-5" },
-    "fast": { "provider": "anthropic", "model": "claude-haiku-4-5" },
+    "writer": { "provider": "openrouter", "model": "anthropic/claude-sonnet-4-5" },
+    "fast": { "provider": "openrouter", "model": "openai/gpt-4.1-mini" },
     "judge": { "provider": "google", "model": "gemini-2.5-pro" }
   },
   "eval": {

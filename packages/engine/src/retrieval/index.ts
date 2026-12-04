@@ -1,6 +1,8 @@
 import {
   type Channel,
   type Lang,
+  type LlmClient,
+  type RealTalkConfig,
   type RetrievalService,
   type RetrievedExemplar,
   tokenizeForFts,
@@ -32,8 +34,89 @@ function buildFtsOrQuery(query: string, lang: Lang): string {
   return unique.map((t) => `"${t}"`).join(" OR ");
 }
 
+export function cosineSimilarity(a: number[], b: number[]): number {
+  const len = Math.min(a.length, b.length);
+  if (len === 0) return 0;
+  let dot = 0;
+  let magA = 0;
+  let magB = 0;
+  for (let i = 0; i < len; i++) {
+    const va = a[i] ?? 0;
+    const vb = b[i] ?? 0;
+    dot += va * vb;
+    magA += va * va;
+    magB += vb * vb;
+  }
+  const denom = Math.sqrt(magA) * Math.sqrt(magB);
+  return denom === 0 ? 0 : dot / denom;
+}
+
+function textBagSimilarity(a: string, b: string, lang: Lang): number {
+  const setA = new Set(tokenizeForFts(a, lang).split(/\s+/).filter(Boolean));
+  const setB = new Set(tokenizeForFts(b, lang).split(/\s+/).filter(Boolean));
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let inter = 0;
+  for (const t of setA) {
+    if (setB.has(t)) inter += 1;
+  }
+  return inter / (setA.size + setB.size - inter);
+}
+
+/**
+ * Index all non-held-out chunks for a style into `chunk_embeddings` + `chunks_vec`.
+ */
+export async function indexStyleEmbeddings(params: {
+  store: RealTalkStore;
+  llm: LlmClient;
+  styleId: string;
+  embeddingModel: string;
+  batchSize?: number;
+}): Promise<{ indexed: number; dimensions: number }> {
+  params.store.requireStyle(params.styleId);
+  if (!params.llm.embed) {
+    return { indexed: 0, dimensions: 0 };
+  }
+
+  const allChunks = params.store.listChunks(params.styleId, { isHeldOut: false });
+  const existing = new Set(
+    params.store.listChunkEmbeddings(params.styleId, params.embeddingModel).map((e) => e.chunkId),
+  );
+  const pending = allChunks.filter((c) => !existing.has(c.id));
+  if (pending.length === 0) {
+    const anyExisting = params.store.listChunkEmbeddings(params.styleId, params.embeddingModel)[0];
+    return { indexed: 0, dimensions: anyExisting?.dimensions ?? 0 };
+  }
+
+  const batchSize = params.batchSize ?? 32;
+  let totalIndexed = 0;
+  let dims = 0;
+
+  for (let i = 0; i < pending.length; i += batchSize) {
+    const slice = pending.slice(i, i + batchSize);
+    const vectors = await params.llm.embed(slice.map((c) => c.text));
+    const records = slice
+      .map((c, idx) => ({
+        chunkId: c.id,
+        styleId: params.styleId,
+        embeddingModel: params.embeddingModel,
+        vector: vectors[idx] ?? [],
+      }))
+      .filter((r) => r.vector.length > 0);
+    if (records.length > 0) {
+      dims = records[0]!.vector.length;
+      params.store.upsertChunkEmbeddings(records);
+      totalIndexed += records.length;
+    }
+  }
+
+  return { indexed: totalIndexed, dimensions: dims };
+}
+
 export class SqliteRetrievalService implements RetrievalService {
-  constructor(private readonly store: RealTalkStore) {}
+  constructor(
+    private readonly store: RealTalkStore,
+    private readonly options: { llm?: LlmClient; config?: RealTalkConfig } = {},
+  ) {}
 
   async search(params: {
     styleId: string;
@@ -48,32 +131,9 @@ export class SqliteRetrievalService implements RetrievalService {
     const maxTokenBudget = params.maxTokenBudget ?? 2400;
     const ftsQuery = buildFtsOrQuery(params.query, params.lang);
 
-    const picked: RetrievedExemplar[] = [];
-    const seenDocIds = new Set<string>();
-    let usedTokens = 0;
-
-    const pushRow = (row: RawSearchRow, fallbackChannel: boolean): boolean => {
-      if (seenDocIds.has(row.documentId)) return false;
-      const cost = estimateTokens(row.text);
-      if (picked.length > 0 && usedTokens + cost > maxTokenBudget) return false;
-      seenDocIds.add(row.documentId);
-      usedTokens += cost;
-      picked.push({
-        chunkId: row.chunkId,
-        documentId: row.documentId,
-        sourceLabel: row.sourceLabel,
-        channel: (row.channel as Channel | null) ?? undefined,
-        lang: row.lang as Lang,
-        text: row.text,
-        // SQLite FTS5 bm25() returns negative scores where lower (more negative) = better
-        score: Math.abs(row.bm25Score),
-        fallbackChannel,
-      });
-      return true;
-    };
-
+    // 1. Gather BM25 candidates (same channel first, then cross-channel)
+    const bm25Candidates: Array<{ row: RawSearchRow; fallbackChannel: boolean }> = [];
     if (ftsQuery) {
-      // 1. Same channel + same lang + is_held_out = 0
       if (params.channel) {
         const channelRows = this.store.sqlite
           .prepare(
@@ -96,47 +156,195 @@ export class SqliteRetrievalService implements RetrievalService {
             ORDER BY bm25(chunks_fts)
             LIMIT ?`,
           )
-          .all(ftsQuery, params.styleId, params.lang, params.channel, limit * 3) as RawSearchRow[];
+          .all(ftsQuery, params.styleId, params.lang, params.channel, limit * 5) as RawSearchRow[];
 
-        for (const r of channelRows) {
-          pushRow(r, false);
-          if (picked.length >= limit) break;
+        for (const row of channelRows) {
+          bm25Candidates.push({ row, fallbackChannel: false });
         }
       }
 
-      // 2. Widen across channels if no channel specified or < min(2, limit) hits
-      const widenThreshold = params.channel ? Math.min(2, limit) : limit;
-      if (picked.length < widenThreshold || (!params.channel && picked.length < limit)) {
-        const crossRows = this.store.sqlite
-          .prepare(
-            `SELECT
-              c.id AS chunkId,
-              c.document_id AS documentId,
-              d.source_label AS sourceLabel,
-              c.channel AS channel,
-              c.lang AS lang,
-              c.text AS text,
-              bm25(chunks_fts) AS bm25Score
-            FROM chunks_fts
-            JOIN chunks c ON c.id = chunks_fts.chunk_id
-            JOIN documents d ON d.id = c.document_id
-            WHERE chunks_fts MATCH ?
-              AND c.style_id = ?
-              AND c.is_held_out = 0
-              AND c.lang = ?
-            ORDER BY bm25(chunks_fts)
-            LIMIT ?`,
-          )
-          .all(ftsQuery, params.styleId, params.lang, limit * 4) as RawSearchRow[];
+      const crossRows = this.store.sqlite
+        .prepare(
+          `SELECT
+            c.id AS chunkId,
+            c.document_id AS documentId,
+            d.source_label AS sourceLabel,
+            c.channel AS channel,
+            c.lang AS lang,
+            c.text AS text,
+            bm25(chunks_fts) AS bm25Score
+          FROM chunks_fts
+          JOIN chunks c ON c.id = chunks_fts.chunk_id
+          JOIN documents d ON d.id = c.document_id
+          WHERE chunks_fts MATCH ?
+            AND c.style_id = ?
+            AND c.is_held_out = 0
+            AND c.lang = ?
+          ORDER BY bm25(chunks_fts)
+          LIMIT ?`,
+        )
+        .all(ftsQuery, params.styleId, params.lang, limit * 6) as RawSearchRow[];
 
-        for (const r of crossRows) {
-          pushRow(r, Boolean(params.channel && r.channel !== params.channel));
-          if (picked.length >= limit) break;
+      const seenBm25 = new Set(bm25Candidates.map((x) => x.row.chunkId));
+      for (const row of crossRows) {
+        if (seenBm25.has(row.chunkId)) continue;
+        bm25Candidates.push({
+          row,
+          fallbackChannel: Boolean(params.channel && row.channel !== params.channel),
+        });
+      }
+    }
+
+    // 2. Gather Vector candidates if embedding model + stored vectors exist
+    const embModel = this.options.config?.embedding?.model;
+    const llmEmbed = this.options.llm?.embed?.bind(this.options.llm);
+    const vectorMap = new Map<string, number[]>();
+    const vecRanked: Array<{ row: RawSearchRow; sim: number; fallbackChannel: boolean }> = [];
+
+    if (embModel && llmEmbed) {
+      const storedEmbeddings = this.store.listChunkEmbeddings(params.styleId, embModel);
+      if (storedEmbeddings.length > 0) {
+        const [queryVec] = await llmEmbed([params.query]);
+        if (queryVec && queryVec.length > 0) {
+          for (const e of storedEmbeddings) vectorMap.set(e.chunkId, e.vector);
+
+          // Load eligible non-held-out chunks metadata
+          const eligibleRows = this.store.sqlite
+            .prepare(
+              `SELECT
+                c.id AS chunkId,
+                c.document_id AS documentId,
+                d.source_label AS sourceLabel,
+                c.channel AS channel,
+                c.lang AS lang,
+                c.text AS text,
+                0.0 AS bm25Score
+              FROM chunks c
+              JOIN documents d ON d.id = c.document_id
+              WHERE c.style_id = ?
+                AND c.is_held_out = 0
+                AND c.lang = ?`,
+            )
+            .all(params.styleId, params.lang) as RawSearchRow[];
+
+          for (const row of eligibleRows) {
+            const vec = vectorMap.get(row.chunkId);
+            if (!vec) continue;
+            const sim = cosineSimilarity(queryVec, vec);
+            vecRanked.push({
+              row,
+              sim,
+              fallbackChannel: Boolean(params.channel && row.channel !== params.channel),
+            });
+          }
+          vecRanked.sort((a, b) => {
+            if (params.channel) {
+              const aMatch = a.row.channel === params.channel ? 0 : 1;
+              const bMatch = b.row.channel === params.channel ? 0 : 1;
+              if (aMatch !== bMatch && Math.abs(b.sim - a.sim) < 0.08) {
+                return aMatch - bMatch;
+              }
+            }
+            return b.sim - a.sim;
+          });
         }
       }
     }
 
-    // 3. Fallback when FTS5 query had zero matches (novel topic)
+    // 3. Reciprocal Rank Fusion (RRF, k=60) + Maximal Marginal Relevance (MMR, lambda=0.7)
+    const candidatePool = new Map<
+      string,
+      { row: RawSearchRow; rrfScore: number; fallbackChannel: boolean }
+    >();
+    const rrfK = 60;
+
+    bm25Candidates.forEach((item, rank) => {
+      const prev = candidatePool.get(item.row.chunkId);
+      const boost = item.fallbackChannel ? 0.9 : 1.0;
+      const contrib = boost / (rrfK + rank + 1);
+      if (prev) {
+        prev.rrfScore += contrib;
+      } else {
+        candidatePool.set(item.row.chunkId, {
+          row: item.row,
+          rrfScore: contrib,
+          fallbackChannel: item.fallbackChannel,
+        });
+      }
+    });
+
+    vecRanked.slice(0, limit * 6).forEach((item, rank) => {
+      const prev = candidatePool.get(item.row.chunkId);
+      const boost = item.fallbackChannel ? 0.9 : 1.0;
+      const contrib = boost / (rrfK + rank + 1);
+      if (prev) {
+        prev.rrfScore += contrib;
+      } else {
+        candidatePool.set(item.row.chunkId, {
+          row: item.row,
+          rrfScore: contrib,
+          fallbackChannel: item.fallbackChannel,
+        });
+      }
+    });
+
+    const pool = [...candidatePool.values()].sort((a, b) => b.rrfScore - a.rrfScore);
+    const picked: RetrievedExemplar[] = [];
+    const seenDocIds = new Set<string>();
+    let usedTokens = 0;
+
+    if (pool.length > 0) {
+      const maxRrf = pool[0]!.rrfScore || 1;
+      const remaining = [...pool];
+      const lambda = 0.7;
+
+      while (remaining.length > 0 && picked.length < limit) {
+        let bestIdx = -1;
+        let bestMmr = -Infinity;
+
+        for (let i = 0; i < remaining.length; i++) {
+          const cand = remaining[i]!;
+          if (seenDocIds.has(cand.row.documentId)) continue;
+
+          const rel = cand.rrfScore / maxRrf;
+          let maxRedundancy = 0;
+          const candVec = vectorMap.get(cand.row.chunkId);
+          for (const chosen of picked) {
+            const chosenVec = vectorMap.get(chosen.chunkId);
+            const sim =
+              candVec && chosenVec
+                ? cosineSimilarity(candVec, chosenVec)
+                : textBagSimilarity(cand.row.text, chosen.text, params.lang);
+            if (sim > maxRedundancy) maxRedundancy = sim;
+          }
+          const mmr = lambda * rel - (1 - lambda) * maxRedundancy;
+          if (mmr > bestMmr) {
+            bestMmr = mmr;
+            bestIdx = i;
+          }
+        }
+
+        if (bestIdx === -1) break;
+        const chosen = remaining.splice(bestIdx, 1)[0]!;
+        const cost = estimateTokens(chosen.row.text);
+        if (picked.length > 0 && usedTokens + cost > maxTokenBudget) continue;
+
+        seenDocIds.add(chosen.row.documentId);
+        usedTokens += cost;
+        picked.push({
+          chunkId: chosen.row.chunkId,
+          documentId: chosen.row.documentId,
+          sourceLabel: chosen.row.sourceLabel,
+          channel: (chosen.row.channel as Channel | null) ?? undefined,
+          lang: chosen.row.lang as Lang,
+          text: chosen.row.text,
+          score: chosen.rrfScore,
+          fallbackChannel: chosen.fallbackChannel,
+        });
+      }
+    }
+
+    // 4. Cold-start fallback when both BM25 and Vector returned 0 matches
     if (picked.length === 0) {
       const fallbackRows = this.store.sqlite
         .prepare(
@@ -168,7 +376,21 @@ export class SqliteRetrievalService implements RetrievalService {
         ) as RawSearchRow[];
 
       for (const r of fallbackRows) {
-        pushRow(r, Boolean(params.channel && r.channel !== params.channel));
+        if (seenDocIds.has(r.documentId)) continue;
+        const cost = estimateTokens(r.text);
+        if (picked.length > 0 && usedTokens + cost > maxTokenBudget) continue;
+        seenDocIds.add(r.documentId);
+        usedTokens += cost;
+        picked.push({
+          chunkId: r.chunkId,
+          documentId: r.documentId,
+          sourceLabel: r.sourceLabel,
+          channel: (r.channel as Channel | null) ?? undefined,
+          lang: r.lang as Lang,
+          text: r.text,
+          score: 0,
+          fallbackChannel: Boolean(params.channel && r.channel !== params.channel),
+        });
         if (picked.length >= limit) break;
       }
     }
