@@ -1,9 +1,11 @@
 import type {
+  DocLengthStats,
   EnMeasurements,
   Lang,
   MeasurementsBundle,
   SentenceStats,
   StatValue,
+  StructuralRates,
   ZhMeasurements,
 } from "../schema/index.js";
 import { detectLang, measureTextUnits, segmentSentences, tokenizeForFts } from "../text/index.js";
@@ -69,6 +71,35 @@ function toSentenceStats(values: number[]): SentenceStats {
   };
 }
 
+export function computeDocLengthStats(lengths: number[]): DocLengthStats {
+  const sorted = [...lengths].filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b);
+  return {
+    mean: mean(sorted),
+    p25: percentile(sorted, 0.25),
+    p50: percentile(sorted, 0.5),
+    p75: percentile(sorted, 0.75),
+  };
+}
+
+export function computeStructuralRates(texts: string[]): StructuralRates {
+  if (texts.length === 0) {
+    return { subheadingRate: 0, listRate: 0, codeBlockRate: 0 };
+  }
+  let subheadings = 0;
+  let lists = 0;
+  let codeBlocks = 0;
+  for (const t of texts) {
+    if (/^\s{0,3}#{1,6}\s+\S/m.test(t)) subheadings += 1;
+    if (/^\s{0,3}(?:[-*•]|\d+\.)\s+\S/m.test(t)) lists += 1;
+    if (/```[\s\S]*?```/.test(t)) codeBlocks += 1;
+  }
+  return {
+    subheadingRate: subheadings / texts.length,
+    listRate: lists / texts.length,
+    codeBlockRate: codeBlocks / texts.length,
+  };
+}
+
 function countOccurrences(text: string, terms: string[]): number {
   let count = 0;
   // Sort longest-first so multi-char tokens like 我们 / 说白了 match before 我
@@ -111,19 +142,45 @@ export interface ZhDocScalarMetrics {
 
 const ZH_PUNCT_KEYS = ["，", "。", "！", "？", "；", "：", "……", "——", "“”", "「」"] as const;
 
+/**
+ * Strip Markdown table separator lines (`| --- | --- |`) and flatten pipe delimiters
+ * so Markdown table syntax does not skew punctuation purity or sentence length metrics.
+ */
+export function stripTableMarkupForStylometry(text: string): string {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const cleaned: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)*\s*\|?$/.test(trimmed)) continue;
+    if (/^\|.*\|$/.test(trimmed)) {
+      cleaned.push(
+        trimmed
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .replace(/\s*\|\s*/g, " ")
+          .trim(),
+      );
+      continue;
+    }
+    cleaned.push(line);
+  }
+  return cleaned.join("\n");
+}
+
 export function extractZhDocMetrics(text: string): ZhDocScalarMetrics {
-  const unitInfo = measureTextUnits(text);
+  const cleanText = stripTableMarkupForStylometry(text);
+  const unitInfo = measureTextUnits(cleanText);
   const units = Math.max(unitInfo.zhEquivalentUnits, 1);
   const scale1k = 1000 / units;
 
-  const paragraphs = text
+  const paragraphs = cleanText
     .split(/\n{2,}/)
     .map((p) => p.trim())
     .filter(Boolean);
   const effectiveParagraphs =
     paragraphs.length > 0
       ? paragraphs
-      : text
+      : cleanText
           .split(/\n+/)
           .map((p) => p.trim())
           .filter(Boolean);
@@ -151,16 +208,16 @@ export function extractZhDocMetrics(text: string): ZhDocScalarMetrics {
   const totalSentences = Math.max(sentenceUnits.length, 1);
 
   const punctCounts: Record<string, number> = {
-    "，": countRegex(text, /，/g),
-    "。": countRegex(text, /。/g),
-    "！": countRegex(text, /！/g),
-    "？": countRegex(text, /？/g),
-    "；": countRegex(text, /；/g),
-    "：": countRegex(text, /：/g),
-    "……": countRegex(text, /……|\.{3,}/g),
-    "——": countRegex(text, /——|--/g),
-    "“”": countRegex(text, /[“”]/g),
-    "「」": countRegex(text, /[「」]/g),
+    "，": countRegex(cleanText, /，/g),
+    "。": countRegex(cleanText, /。/g),
+    "！": countRegex(cleanText, /！/g),
+    "？": countRegex(cleanText, /？/g),
+    "；": countRegex(cleanText, /；/g),
+    "：": countRegex(cleanText, /：/g),
+    "……": countRegex(cleanText, /……|\.{3,}/g),
+    "——": countRegex(cleanText, /——|--/g),
+    "“”": countRegex(cleanText, /[“”]/g),
+    "「」": countRegex(cleanText, /[「」]/g),
   };
 
   const punctPer1k: Record<string, number> = {};
@@ -168,30 +225,30 @@ export function extractZhDocMetrics(text: string): ZhDocScalarMetrics {
     punctPer1k[k] = (punctCounts[k] ?? 0) * scale1k;
   }
 
-  const fullwidthPunct = countRegex(text, /[，。！？；：、“”‘’「」『』（）【】《》……——]/g);
-  const halfwidthPunct = countRegex(text, /[,.;:!?()[\]"']/g);
+  const fullwidthPunct = countRegex(cleanText, /[，。！？；：、“”‘’「」『』（）【】《》……——]/g);
+  const halfwidthPunct = countRegex(cleanText, /[,.;:!?()[\]"']/g);
   const totalPunct = fullwidthPunct + halfwidthPunct;
   const cjkPunctPurity = totalPunct === 0 ? 1 : fullwidthPunct / totalPunct;
 
   // Pangu spacing rate at CJK-ASCII boundaries
   const spacedBoundaries =
-    countRegex(text, /\p{Script=Han} +[A-Za-z0-9]/gu) +
-    countRegex(text, /[A-Za-z0-9] +\p{Script=Han}/gu);
+    countRegex(cleanText, /\p{Script=Han} +[A-Za-z0-9]/gu) +
+    countRegex(cleanText, /[A-Za-z0-9] +\p{Script=Han}/gu);
   const unspacedBoundaries =
-    countRegex(text, /\p{Script=Han}[A-Za-z0-9]/gu) +
-    countRegex(text, /[A-Za-z0-9]\p{Script=Han}/gu);
+    countRegex(cleanText, /\p{Script=Han}[A-Za-z0-9]/gu) +
+    countRegex(cleanText, /[A-Za-z0-9]\p{Script=Han}/gu);
   const totalBoundaries = spacedBoundaries + unspacedBoundaries;
   const panguSpacingRate = totalBoundaries === 0 ? 1 : spacedBoundaries / totalBoundaries;
 
   // Modal particles at clause/sentence ends or whitespace boundaries
   const modalHits = countRegex(
-    text,
+    cleanText,
     new RegExp(`(?:${ZH_MODAL_PARTICLES.join("|")})(?=[，。！？；：,.!?\\s]|$)`, "g"),
   );
-  const connectorHits = countOccurrences(text, ZH_COLLOQUIAL_CONNECTORS);
-  const firstPersonHits = countOccurrences(text, ZH_FIRST_PERSON);
-  const secondPersonHits = countOccurrences(text, ZH_SECOND_PERSON);
-  const emojiHits = countRegex(text, EMOJI_RE);
+  const connectorHits = countOccurrences(cleanText, ZH_COLLOQUIAL_CONNECTORS);
+  const firstPersonHits = countOccurrences(cleanText, ZH_FIRST_PERSON);
+  const secondPersonHits = countOccurrences(cleanText, ZH_SECOND_PERSON);
+  const emojiHits = countRegex(cleanText, EMOJI_RE);
 
   return {
     units: unitInfo.zhEquivalentUnits,
@@ -227,6 +284,9 @@ export function computeZhMeasurements(texts: string[]): ZhMeasurements {
   return {
     docCount: docs.length,
     totalUnits: docs.reduce((acc, d) => acc + d.units, 0),
+    docLengthUnits: computeDocLengthStats(docs.map((d) => d.units)),
+    paragraphsPerDoc: computeDocLengthStats(docs.map((d) => Math.max(d.paraSentenceCounts.length, 1))),
+    structuralRates: computeStructuralRates(texts),
     sentenceLenUnits: toSentenceStats(allSentenceUnits),
     paragraphLenSentences: {
       mean: paraStat.mean,
@@ -267,18 +327,19 @@ export interface EnDocScalarMetrics {
 const EN_PUNCT_KEYS = [",", ";", ":", "—", "()", "!", "?", "..."] as const;
 
 export function extractEnDocMetrics(text: string): EnDocScalarMetrics {
-  const unitInfo = measureTextUnits(text);
+  const cleanText = stripTableMarkupForStylometry(text);
+  const unitInfo = measureTextUnits(cleanText);
   const words = Math.max(unitInfo.latinWords, 1);
   const scale1k = 1000 / words;
 
-  const paragraphs = text
+  const paragraphs = cleanText
     .split(/\n{2,}/)
     .map((p) => p.trim())
     .filter(Boolean);
   const effectiveParagraphs =
     paragraphs.length > 0
       ? paragraphs
-      : text
+      : cleanText
           .split(/\n+/)
           .map((p) => p.trim())
           .filter(Boolean);
@@ -306,14 +367,14 @@ export function extractEnDocMetrics(text: string): EnDocScalarMetrics {
   const totalSentences = Math.max(sentenceWords.length, 1);
 
   const punctCounts: Record<string, number> = {
-    ",": countRegex(text, /,/g),
-    ";": countRegex(text, /;/g),
-    ":": countRegex(text, /:/g),
-    "—": countRegex(text, /—|--/g),
-    "()": countRegex(text, /\([^)]*\)/g),
-    "!": countRegex(text, /!/g),
-    "?": countRegex(text, /\?/g),
-    "...": countRegex(text, /\.{3}|…/g),
+    ",": countRegex(cleanText, /,/g),
+    ";": countRegex(cleanText, /;/g),
+    ":": countRegex(cleanText, /:/g),
+    "—": countRegex(cleanText, /—|--/g),
+    "()": countRegex(cleanText, /\([^)]*\)/g),
+    "!": countRegex(cleanText, /!/g),
+    "?": countRegex(cleanText, /\?/g),
+    "...": countRegex(cleanText, /\.{3}|…/g),
   };
 
   const punctPer1k: Record<string, number> = {};
@@ -321,8 +382,8 @@ export function extractEnDocMetrics(text: string): EnDocScalarMetrics {
     punctPer1k[k] = (punctCounts[k] ?? 0) * scale1k;
   }
 
-  const contractions = countRegex(text, EN_CONTRACTIONS_RE);
-  const expanded = countRegex(text, EN_EXPANDED_RE);
+  const contractions = countRegex(cleanText, EN_CONTRACTIONS_RE);
+  const expanded = countRegex(cleanText, EN_EXPANDED_RE);
   const contractionOpportunities = contractions + expanded;
   const contractionRate =
     contractionOpportunities === 0 ? 0 : contractions / contractionOpportunities;
@@ -337,10 +398,10 @@ export function extractEnDocMetrics(text: string): EnDocScalarMetrics {
     contractionRate,
     questionRate: questionCount / totalSentences,
     exclamationRate: exclamationCount / totalSentences,
-    firstPersonPer1k: countRegex(text, EN_FIRST_PERSON_RE) * scale1k,
-    secondPersonPer1k: countRegex(text, EN_SECOND_PERSON_RE) * scale1k,
-    thirdPersonPer1k: countRegex(text, EN_THIRD_PERSON_RE) * scale1k,
-    emojiPer1kWords: countRegex(text, EMOJI_RE) * scale1k,
+    firstPersonPer1k: countRegex(cleanText, EN_FIRST_PERSON_RE) * scale1k,
+    secondPersonPer1k: countRegex(cleanText, EN_SECOND_PERSON_RE) * scale1k,
+    thirdPersonPer1k: countRegex(cleanText, EN_THIRD_PERSON_RE) * scale1k,
+    emojiPer1kWords: countRegex(cleanText, EMOJI_RE) * scale1k,
   };
 }
 
@@ -358,6 +419,9 @@ export function computeEnMeasurements(texts: string[]): EnMeasurements {
   return {
     docCount: docs.length,
     totalWords: docs.reduce((acc, d) => acc + d.words, 0),
+    docLengthWords: computeDocLengthStats(docs.map((d) => d.words)),
+    paragraphsPerDoc: computeDocLengthStats(docs.map((d) => Math.max(d.paraSentenceCounts.length, 1))),
+    structuralRates: computeStructuralRates(texts),
     sentenceLenWords: toSentenceStats(allSentenceWords),
     paragraphLenSentences: {
       mean: paraStat.mean,

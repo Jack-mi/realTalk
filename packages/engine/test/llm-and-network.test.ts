@@ -1,5 +1,6 @@
 import { getDefaultConfig, type RealTalkConfig, RealTalkError } from "@realtalk/core";
 import { describe, expect, it } from "vitest";
+import { extractJsonFromText } from "../src/llm/index.js";
 import { HttpLlmClient, ingestSamples, RealTalkStore } from "../src/index.js";
 
 function makeConfig(providerType: "openai" | "google-gemini" | "openrouter"): RealTalkConfig {
@@ -223,5 +224,20 @@ describe("HttpLlmClient (openai / google-gemini / openrouter) & network ingestor
     expect(r2.skippedDuplicates).toBe(1);
 
     store.close();
+  });
+});
+
+describe("extractJsonFromText", () => {
+  it("keeps JSON intact when a string value contains a fenced code block", () => {
+    const raw =
+      '{"rawText":"Install it:\\n\\n```bash\\ndatasette llm keys set openai\\n```\\n\\nThen paste the key."}';
+    const parsed = extractJsonFromText(raw) as { rawText: string };
+    expect(parsed.rawText).toContain("```bash");
+    expect(parsed.rawText).toContain("datasette llm keys set openai");
+  });
+
+  it("still unwraps a reply that is entirely fenced", () => {
+    const parsed = extractJsonFromText('```json\n{"ok":true}\n```') as { ok: boolean };
+    expect(parsed.ok).toBe(true);
   });
 });

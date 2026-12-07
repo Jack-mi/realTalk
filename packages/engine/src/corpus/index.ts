@@ -262,7 +262,7 @@ export function chunkCleanProse(
     const sents = segmentSentences(para, pLang);
     let buf = "";
     for (const s of sents) {
-      const candidate = buf ? `${buf} ${s}` : s;
+      const candidate = buf ? (pLang === "zh" ? `${buf}${s}` : `${buf} ${s}`) : s;
       if (measureSize(candidate, pLang) <= pMax) {
         buf = candidate;
       } else {
@@ -272,6 +272,9 @@ export function chunkCleanProse(
     }
     if (buf) normalizedUnits.push(buf);
   }
+
+const FORMAL_HEADING_RE =
+  /^(?:[一二三四五六七八九十]+、|（[一二三四五六七八九十]+）|第[一二三四五六七八九十\d]+[章节部分]|#{1,3}\s+\S)/;
 
   const chunks: string[] = [];
   let current = "";
@@ -283,7 +286,8 @@ export function chunkCleanProse(
     const candidate = `${current}\n\n${unit}`;
     const curSize = measureSize(current, docLang);
     const candSize = measureSize(candidate, docLang);
-    if (curSize < minLimit && candSize <= maxLimit) {
+    const startsNewSection = FORMAL_HEADING_RE.test(unit.trim()) && curSize >= 40;
+    if (curSize < minLimit && candSize <= maxLimit && !startsNewSection) {
       current = candidate;
     } else {
       chunks.push(current);
@@ -619,7 +623,11 @@ export async function ingestSamples(
   }));
 
   for (const cand of candidates) {
-    const cleanText = extractCleanProse(cand.rawText, options.footerPatterns);
+    const preserveFormal = cand.channel === "doc";
+    const cleanText = extractCleanProse(cand.rawText, options.footerPatterns, {
+      preserveBlockquotes: preserveFormal,
+      preserveTables: preserveFormal,
+    });
     const verdict = evaluateProseGate(cleanText, { channel: cand.channel });
     if (!verdict.accepted) {
       const reason: ProseRejectReason = verdict.reason ?? "not-prose";

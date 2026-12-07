@@ -1,11 +1,15 @@
-import { getDefaultConfig } from "@realtalk/core";
+import { getChannelSpec, getDefaultConfig } from "@realtalk/core";
 import { describe, expect, it } from "vitest";
 import {
   computeFoolScore,
+  getExemplarCountForConfidence,
+  getPromptTrack,
   ingestSamples,
   MockLlmClient,
   RealTalkEngine,
   RealTalkStore,
+  resolveTargetLengthRange,
+  runWriter,
   SqliteBlindLineupJudge,
 } from "../src/index.js";
 
@@ -203,6 +207,10 @@ function createSmartMockLlm(
           argumentDepth: 4.5,
           antiSlopCleanliness: 5.0,
           channelFit: 4.5,
+          concreteSpecificity: 4.0,
+          openingHook: 3.5,
+          dimensionNotes: { voiceAuthenticity: "cadence matches" },
+          topFixes: ["open with a concrete number"],
           notes: "Good style alignment.",
         };
       }
@@ -371,6 +379,607 @@ describe("multi-agent state machine, personalize fidelity, top-editor & eval", (
     if (verifyRes.status === "complete") {
       expect(verifyRes.drafts[0]!.report.lineup).toBeDefined();
     }
+
+    // Verify A/A Blind Lineup sanity check and non-leaky length range resolution
+    const sanity = await engine.runEvalSanityCheck("full", { samples: 3, shuffles: 2, concurrency: 4 });
+    expect(sanity.sampleCount).toBeGreaterThan(0);
+    expect(sanity.normalized).toBe(true);
+    expect(sanity.avgRealDocFoolScore).toBe(1);
+    expect(sanity.passed).toBe(true);
+
+    const profile = store.getActiveProfile("full")!;
+    const range = resolveTargetLengthRange({
+      store,
+      styleId: "full",
+      profile,
+      channel: "wechat",
+      lang: "zh",
+    });
+    expect(range).toBeDefined();
+    expect(range!.min).toBeLessThanOrEqual(range!.target);
+    expect(range!.target).toBeLessThanOrEqual(range!.max);
+    expect(getExemplarCountForConfidence("high")).toBe(5);
+
+    // Verify explicit datasetId selection in runEval
+    const explicitEval = await engine.runEval("full", {
+      datasetId: ds.datasetId,
+      concurrency: 4,
+    });
+    expect(explicitEval.datasetId).toBe(ds.datasetId);
+
+    store.close();
+  });
+
+  it("dispatches decoupled ZH_PROMPT_TRACK and EN_PROMPT_TRACK across full long-form write, rewrite, and eval flows", async () => {
+    expect(getPromptTrack("zh").lang).toBe("zh");
+    expect(getPromptTrack("en").lang).toBe("en");
+
+    const config = getDefaultConfig("/tmp/rt-dual-track");
+
+    // 1. ZH Track: verify native Chinese prompts across profile, write, rewrite, eval, rubric, and fidelity
+    const zhStore = new RealTalkStore(":memory:");
+    await seedBloggerCorpus(zhStore, "zh-author", 15);
+    const zhLlm = createSmartMockLlm({ foolFirstAttempt: true });
+    const zhEngine = new RealTalkEngine(zhStore, zhLlm, config);
+
+    await zhEngine.synthesizeProfile("zh-author");
+    await zhEngine.generate({
+      prompt: "复盘一次异步调度器把 P95 延迟从 120ms 降到 18ms 的改造",
+      styleId: "zh-author",
+      channels: ["wechat"],
+      mode: "instant",
+    });
+    await zhEngine.personalize({
+      text: "我们把 `scheduler.ts` 改造成异步流水线后，延迟从 120ms 降到了 18ms。",
+      styleId: "zh-author",
+      channel: "wechat",
+    });
+    await zhEngine.buildEvalDataset("zh-author", 2);
+    await zhEngine.runEval("zh-author", { includeRubric: true, concurrency: 2 });
+
+    const zhProfileCall = zhLlm.calls.find((c) => c.system.includes("computational stylistician"));
+    const zhWriterCall = zhLlm.calls.find((c) => c.system.includes("Writer agent"));
+    const zhRewriterCall = zhLlm.calls.find((c) => c.system.includes("VoiceRewriter"));
+    const zhCriticCall = zhLlm.calls.find((c) => c.system.includes("EditorialCritic"));
+    const zhBriefCall = zhLlm.calls.find((c) => c.system.includes("BriefExtractor"));
+    const zhJudgeCall = zhLlm.calls.find((c) => c.system.includes("forensic literary critic"));
+    const zhRubricCall = zhLlm.calls.find((c) => c.system.includes("rubric evaluator"));
+    const zhFidelityCall = zhLlm.calls.find((c) => c.system.includes("fidelity auditor"));
+
+    expect(zhProfileCall?.system).toContain("资深中文计算文体学专家");
+    expect(zhWriterCall?.system).toContain("中文主笔");
+    expect(zhWriterCall?.prompt).toContain("定量文体靶标");
+    expect(zhRewriterCall?.system).toContain("中文文风改写专家");
+    expect(zhCriticCall?.system).toContain("中文结构外科审稿人");
+    expect(zhBriefCall?.system).toContain("中性内容抽象器");
+    expect(zhJudgeCall?.system).toContain("顶级中文法医级文体鉴定专家");
+    expect(zhRubricCall?.system).toContain("资深中文编辑");
+    expect(zhFidelityCall?.system).toContain("中文事实保真审计员");
+
+    // 2. EN Track: verify English V3 prompts have zero Chinese prompt leakage
+    const enStore = new RealTalkStore(":memory:");
+    enStore.createStyle({ id: "en-author", name: "English Engineer" });
+    const enTopics = [
+      "SQLite WAL checkpoint tuning under bursty write traffic",
+      "PostgreSQL vacuum freeze spikes on append-only telemetry tables",
+      "Linux epoll wakeups and epoll_wait batching in Rust proxies",
+      "Safari IndexedDB quota eviction bugs on iOS background tabs",
+      "Docker BuildKit cache mounts for Python wheel compilation",
+      "Nginx upstream keepalive pool starvation behind AWS ALB",
+      "DuckDB Parquet predicate pushdown on partitioned S3 logs",
+      "Chromium V8 hidden class transitions in hot JSON parsers",
+      "Git packfile delta chains slowing down monorepo shallow clones",
+      "macOS APFS clonefile copy-on-write surprises during test runs",
+      "Cloudflare Workers subrequest limits when proxying RSS feeds",
+      "TypeScript project references incremental build cache misses",
+      "Kubernetes readiness probe flaps during JVM garbage collection",
+      "Redis AOF rewrite disk I/O contention on NVMe volumes",
+      "WebAssembly SIMD text tokenization throughput vs native C",
+      "TLS session ticket rotation causing handshake storms at midnight",
+      "OpenTelemetry span attribute cardinality blowing up Jaeger storage",
+      "Playwright browser context memory leaks on long crawl jobs",
+      "SwiftUI List diffing stutter with large heterogeneous feeds",
+      "Go runtime scheduler preemption jitter in audio DSP pipelines",
+    ];
+    const enSources = enTopics.map((topic, i) => ({
+      kind: "text" as const,
+      title: `en-post-${i}`,
+      channel: "newsletter" as const,
+      content: [
+        `I spent Thursday afternoon debugging ${topic} after our nightly monitoring flagged p95 jumps from 140ms to ${220 + i * 7}ms.`,
+        `Honestly, once I read the trace carefully, the fix took twenty lines: stop repeating work inside the inner loop and verify the metric on real traffic before touching the architecture.`,
+      ].join("\n\n"),
+    }));
+    await ingestSamples(enStore, "en-author", enSources);
+
+    const enLlm = new MockLlmClient({
+      responder: ({ kind, system, prompt }) => {
+        if (kind === "object" && system.includes("computational stylistician")) {
+          return {
+            voice: {
+              formal_casual: 7,
+              technical_accessible: 5,
+              serious_playful: 5,
+              concise_elaborate: 4,
+              reserved_expressive: 6,
+            },
+            lexicon: { signature: ["Honestly"], preferred: ["SQLite"], avoid: ["delve"] },
+            templates: { hooks: ["I shipped"], transitions: [], closers: [], argumentMoves: [] },
+            styleGuideMarkdown: "# EN Style\nDirect, concrete engineering notes.",
+          };
+        }
+        if (kind === "object" && system.includes("channel-specific hooks")) {
+          return { hooks: ["I shipped"], closers: [], toneNotes: "Direct and concrete." };
+        }
+        if (kind === "object" && system.includes("Interviewer")) {
+          return {
+            sufficient: true,
+            brief: {
+              thesis: "Skipping JSON deserialization in SQLite cut query latency from 140ms to 16ms",
+              targetAudience: "software engineers",
+              keyEvidence: ["p95 dropped from 140ms to 16ms"],
+              stance: "Measure the hot loop before rewriting data structures",
+              constraints: [],
+            },
+            questions: [],
+          };
+        }
+        if (kind === "object" && system.includes("Writer agent")) {
+          return {
+            rawText:
+              "I cut p95 query latency from 140ms down to 16ms today just by removing redundant JSON parsing in the SQLite hot loop.",
+          };
+        }
+        if (kind === "object" && system.includes("VoiceRewriter")) {
+          const masks = [...prompt.matchAll(/\[\[MASK_\d{3}\]\]/g)].map((m) => m[0]);
+          return {
+            rawText: `I rebuilt ${masks.join(" ")} and dropped p95 latency from 140ms to 16ms.`,
+          };
+        }
+        if (kind === "object" && system.includes("EditorialCritic")) {
+          const masks = [...prompt.matchAll(/\[\[MASK_\d{3}\]\]/g)].map((m) => m[0]);
+          return {
+            issues: [],
+            revisedDraft:
+              masks.length > 0
+                ? `I rebuilt ${masks.join(" ")} and cut p95 latency from 140ms to 16ms.`
+                : "I cut p95 query latency from 140ms down to 16ms by removing redundant JSON parsing in the SQLite hot loop.",
+          };
+        }
+        if (kind === "object" && system.includes("BriefExtractor")) {
+          return {
+            thesis: "Removing redundant JSON parsing cuts SQLite query latency",
+            targetAudience: "software engineers",
+            keyEvidence: ["140ms down to 16ms"],
+            stance: "pragmatic engineering",
+            constraints: [],
+          };
+        }
+        if (kind === "object" && system.includes("forensic literary critic")) {
+          return { pickedIndex: 99, reason: "indistinguishable" };
+        }
+        if (kind === "object" && system.includes("rubric evaluator")) {
+          return {
+            voiceAuthenticity: 4.5,
+            argumentDepth: 4.5,
+            antiSlopCleanliness: 5,
+            channelFit: 4.5,
+            concreteSpecificity: 4.5,
+            openingHook: 4.5,
+            dimensionNotes: {},
+            topFixes: [],
+            notes: "Clean EN draft.",
+          };
+        }
+        if (kind === "object" && system.includes("fidelity auditor")) {
+          return { passed: true, missingFacts: [], addedHallucinations: [] };
+        }
+        return "English baseline text.";
+      },
+    });
+    const enEngine = new RealTalkEngine(enStore, enLlm, config);
+
+    await enEngine.synthesizeProfile("en-author");
+    await enEngine.generate({
+      prompt: "Explain how skipping JSON parsing cut SQLite p95 latency from 140ms to 16ms",
+      styleId: "en-author",
+      channels: ["newsletter"],
+      mode: "instant",
+    });
+    await enEngine.personalize({
+      text: "We updated `indexer.ts` and reduced p95 latency from 140ms to 16ms.",
+      styleId: "en-author",
+      channel: "newsletter",
+    });
+    await enEngine.buildEvalDataset("en-author", 2);
+    await enEngine.runEval("en-author", { includeRubric: true, concurrency: 2 });
+
+    const enProfileCall = enLlm.calls.find((c) => c.system.includes("computational stylistician"));
+    const enWriterCall = enLlm.calls.find((c) => c.system.includes("Writer agent"));
+    const enRewriterCall = enLlm.calls.find((c) => c.system.includes("VoiceRewriter"));
+    const enCriticCall = enLlm.calls.find((c) => c.system.includes("EditorialCritic"));
+    const enBriefCall = enLlm.calls.find((c) => c.system.includes("BriefExtractor"));
+    const enJudgeCall = enLlm.calls.find((c) => c.system.includes("forensic literary critic"));
+    const enRubricCall = enLlm.calls.find((c) => c.system.includes("rubric evaluator"));
+    const enFidelityCall = enLlm.calls.find((c) => c.system.includes("fidelity auditor"));
+
+    for (const call of [
+      enProfileCall,
+      enWriterCall,
+      enRewriterCall,
+      enCriticCall,
+      enBriefCall,
+      enJudgeCall,
+      enRubricCall,
+      enFidelityCall,
+    ]) {
+      expect(call).toBeDefined();
+      expect(call!.system).not.toMatch(/\p{Script=Han}/u);
+    }
+    expect(enWriterCall!.prompt).toContain("Measured targets (en");
+
+    // 3. ZH third-person attribution guard in runWriter
+    let writerAttempt = 0;
+    const guardLlm = new MockLlmClient({
+      responder: ({ kind, system }) => {
+        if (kind === "object" && system.includes("Writer agent")) {
+          writerAttempt += 1;
+          if (writerAttempt === 1) {
+            return { rawText: "作者认为异步调度能显著压低延迟，本文指出 P95 降到了 18ms。" };
+          }
+          return { rawText: "我把调度器改成异步流水线后，P95 直接降到了 18ms。" };
+        }
+        return {};
+      },
+    });
+    const zhProfile = zhStore.getActiveProfile("zh-author")!;
+    const guarded = await runWriter({
+      llm: guardLlm,
+      lang: "zh",
+      input: {
+        brief: {
+          thesis: "异步调度把 P95 延迟降到了 18ms",
+          targetAudience: "工程师",
+          keyEvidence: ["P95 18ms"],
+          stance: "实测优先",
+          constraints: [],
+        },
+        profile: zhProfile,
+        exemplars: [],
+        channelSpec: getChannelSpec("wechat"),
+      },
+    });
+    expect(writerAttempt).toBe(2);
+    expect(guarded.rawText).not.toContain("作者认为");
+    expect(guardLlm.calls[1]!.prompt).toContain("被拦截的草稿");
+
+    zhStore.close();
+    enStore.close();
+  });
+
+  it("calibrates and routes formal_doc register cleanly across profile, write, rewrite, and eval", async () => {
+    const store = new RealTalkStore(":memory:");
+    store.createStyle({ id: "defense-counsel", name: "刑辩律师" });
+    const legalCases = [
+      {
+        subject: "非国家工作人员受贿案中的商业回扣性质区分",
+        statute: "《刑法》第一百六十三条",
+        detail: "涉案医药推广费系依书面代理协议按季度结算，并非私下收取好处费。",
+        points: [
+          "相关渠道服务合同早在两年前即已签署并完成合规备案",
+          "所有付款均通过银行对公账户转入并开具了完整增值税发票",
+          "下游经销商与终端医院之间不存在任何排他性利益输送约定",
+        ],
+      },
+      {
+        subject: "合同诈骗案里履行意愿与资金链断裂界限",
+        statute: "《刑法》第二百二十四条",
+        detail: "被告公司前期实际交付六批机械设备后因下游回款逾期导致违约。",
+        points: [
+          "签约时厂房设备估值远高于合同预付款总额且处于满产状态",
+          "收款后八成以上资金直接用于采购原材料及支付工人工资",
+          "资金紧张后企业法定代表人主动披露债务并积极协商分期方案",
+        ],
+      },
+      {
+        subject: "侵犯商业秘密案客户名单公知性鉴定问题",
+        statute: "《刑法》第二百一十九条",
+        detail: "涉案四十家采购商联络信息均可通过行业展会名录公开检索取得。",
+        points: [
+          "原告提交的保密制度未对销售部门邮箱附件设定任何加密权限",
+          "鉴定报告把公开招标公告中列明的采购联系人混入所谓秘点范围",
+          "多名客户证言显示系基于价格与交期自主选择更换供应商",
+        ],
+      },
+      {
+        subject: "虚开增值税专用发票案真实货物贸易核查",
+        statute: "《刑法》第二百零五条",
+        detail: "大宗电解铜贸易虽存在仓储提单流转但确有实物交付与对应资金。",
+        points: [
+          "仓库出库单及第三方物流磅单完整记录了每月实际提货吨数",
+          "上游开票方已按规定全额申报缴纳相应销项税款未造成税款流失",
+          "交易价格严格紧随上海有色金属现货日均牌价波动具有合理商业逻辑",
+        ],
+      },
+      {
+        subject: "职务侵占案合伙股权分红争议民事界分",
+        statute: "《刑法》第二百七十一条",
+        detail: "股东间因门店亏损分担比例未决而暂扣的营收款属于股权结算纠纷。",
+        points: [
+          "全体股东微信群聊天记录明确体现各方曾就对赌条款反复磋商",
+          "财务账簿公开透明且每一笔门店备用金支出均有店内监理签字",
+          "工商登记档案之外另有隐名代持补充协议尚未经民事判决确认效力",
+        ],
+      },
+      {
+        subject: "帮助信息网络犯罪活动罪主观明知认定",
+        statute: "《刑法》第二百八十七条之二",
+        detail: "支付接口服务商仅提供标准 SaaS 网关工具且留存了商户实名认证。",
+        points: [
+          "技术后台按月自动触发风控拦截并曾冻结十二个可疑收款账户",
+          "收费标准严格维持千分之三的行业正常费率不存在异常高额分成",
+          "单一银行流水去重后真正关联报案被害人的款项占比不足百分之五",
+        ],
+      },
+      {
+        subject: "污染环境罪第三方检测取样程序合规性",
+        statute: "《刑法》第三百三十八条",
+        detail: "废水取样瓶未按标准规范加注固定剂且样品运输历时超过二十四小时。",
+        points: [
+          "环保执法现场录像显示取样点位混入了园区雨水总排口外部来水",
+          "检测机构实验室原始色谱图谱缺失盲样质控比对校准曲线参数",
+          "涉案排污企业已取得有效排污许可证且在线监测日均数据全部达标",
+        ],
+      },
+      {
+        subject: "串通投标案陪标联络与报价形成机制",
+        statute: "《刑法》第二百二十三条",
+        detail: "两家工程单位共享外部造价咨询顾问独立测算导致预算书模板相近。",
+        points: [
+          "评标委员会最终依据技术评分而非最低报价确定中标候选排序",
+          "其余参与竞标企业各自拥有独立施工资质及完整自有项目部团队",
+          "招标文件工程量清单本身由招标代理机构统一提供故项目编码必然一致",
+        ],
+      },
+      {
+        subject: "销售假冒注册商标的商品罪货值计算基准",
+        statute: "《刑法》第二百一十四条",
+        detail: "尚未售出的库存配件应当依据实际进货成本而非官网专柜零售标价。",
+        points: [
+          "扣押清单中有三箱翻新拆机旧件根本不具有完整品牌整机销售可能性",
+          "电商平台刷单退款记录未经甄别即被统计机构全额计入已销售总额",
+          "权利人出具的商标真伪鉴别书未附具防伪芯片特征比对实验过程",
+        ],
+      },
+      {
+        subject: "非法经营罪场外业务与行政前置衔接",
+        statute: "《刑法》第二百二十五条",
+        detail: "大宗商品基差贸易点价协议属于现货企业套期保值常见商业安排。",
+        points: [
+          "交易双方均具有实体化工原料仓储资质且最终完成实物交割过户",
+          "证监会或地方金融监管部门并未将其定性为变相非法期货集中交易",
+          "涉案平台软件仅撮合意向询价不承担中央对手方集中履约担保职能",
+        ],
+      },
+      {
+        subject: "挪用资金罪集团内部拆借归个人使用判定",
+        statute: "《刑法》第二百七十二条",
+        detail: "母子公司之间临时周转过桥款最终用于偿还集团银行到期授信贷款。",
+        points: [
+          "集团内部资金池管理制度授权财务总监在额度内调拨各分部头寸",
+          "全部资金回流路径均有银行回单佐证未流入任何自然人私人证券账户",
+          "拆借期间已按银行同期贷款基准利率计提并结清相应资金占用利息",
+        ],
+      },
+      {
+        subject: "破坏计算机信息系统罪爬虫后果评估",
+        statute: "《刑法》第二百八十六条",
+        detail: "自动化抓取脚本并发线程控制在每秒五次以内未造成服务器宕机。",
+        points: [
+          "目标网站本身未设置登录鉴权验证且相关商品标价属于公开网页信息",
+          "机房监控日志显示同一时段带宽波动系双十一促销自然流量高峰所致",
+          "报案方自行估算的运维修复费用缺乏第三方司法会计审计票据依据",
+        ],
+      },
+      {
+        subject: "掩饰隐瞒犯罪所得罪二手交易合理对价",
+        statute: "《刑法》第三百一十二条",
+        detail: "典当行按二手腕表评估行情九折收购并在公安治安系统完成登记。",
+        points: [
+          "收购现场高清监控清晰记录卖家出示真实身份证并签署来源承诺书",
+          "交易价格与同期拍卖行成交均值基本持平并不存在明显低价畸形",
+          "店主在获悉上游涉案通告后第一时间主动配合交出涉案手表原件",
+        ],
+      },
+      {
+        subject: "骗取贷款罪足额抵押担保与金融风险",
+        statute: "《刑法》第一百七十五条之一",
+        detail: "涉案授信项下设定了评估价值一点五倍的工业用地现房一抵担保。",
+        points: [
+          "放款银行信贷员在贷前调查环节即已知晓审计报告调整分录细节",
+          "企业在全部贷款存续期内按季足额支付利息未发生一笔实质坏账",
+          "资产处置清收后抵押物拍卖变现款足以全额覆盖本金及逾期罚息",
+        ],
+      },
+      {
+        subject: "拒不支付劳动报酬罪亏损与恶意欠薪区分",
+        statute: "《刑法》第二百七十六条之一",
+        detail: "餐饮连锁因突发物业消防封控停业导致账户司法冻结无法代发工资。",
+        points: [
+          "经营者在账面余额不足后变卖个人名下车辆先行垫付了一半基础薪资",
+          "人社部门下达责令支付通知书前公司一直留守注册地配合员工仲裁",
+          "财务总监从未转移隐匿任何门店收银流水反而提交了全部应收账款",
+        ],
+      },
+      {
+        subject: "提供侵入计算机信息系统程序罪工具中立性",
+        statute: "《刑法》第二百八十五条",
+        detail: "开源自动化测试脚本本意用于企业内网压测并附带授权校验声明。",
+        points: [
+          "软件文档明确要求使用者仅可在自有域名环境运行接口兼容性检测",
+          "被告人售卖售后技术咨询服务时并未教唆买受人绕过验证码机制",
+          "侦查机关委托鉴定的样本经过他人二次反编译篡改并非原始发布版本",
+        ],
+      },
+    ];
+    const legalSamples = legalCases.map((c, i) => ({
+      kind: "text" as const,
+      title: `defense-${i + 1}`,
+      channel: "doc" as const,
+      content: [
+        `一、关于「${c.subject}」的事实与法律分析`,
+        `> 依据${c.statute}规定，定罪量刑必须以查证属实的客观证据链为准绳。`,
+        `辩护人认为，${c.detail}首先，${c.points[0]}；其次，${c.points[1]}；最后，${c.points[2]}。`,
+        `二、关于裁判请求\n\n综上所述，辩护人恳请合议庭采纳本意见，作出公正判决。此致审理法院。`,
+      ].join("\n\n"),
+    }));
+    await ingestSamples(store, "defense-counsel", legalSamples);
+
+    const llm = new MockLlmClient({
+      responder: ({ kind, system, prompt }) => {
+        if (kind === "object" && system.includes("computational stylistician")) {
+          return {
+            voice: {
+              formal_casual: 2,
+              technical_accessible: 3,
+              serious_playful: 1,
+              concise_elaborate: 6,
+              reserved_expressive: 3,
+            },
+            lexicon: {
+              signature: ["辩护人认为", "事实与理由"],
+              preferred: ["依据", "核实"],
+              avoid: ["综上所述", "震撼"],
+            },
+            templates: {
+              hooks: ["一、关于事实认定"],
+              transitions: ["综上所述，"],
+              closers: ["此致人民法院。"],
+              argumentMoves: ["先摆卷宗事实与法条依据，再提量刑建议"],
+            },
+            styleGuideMarkdown: "# 刑辩文书规范\n采用「一、/（一）」层级编号与「辩护人」视角。",
+          };
+        }
+        if (kind === "object" && system.includes("channel-specific hooks")) {
+          return { hooks: ["一、关于案件事实"], closers: ["此致人民法院。"], toneNotes: "严谨正式。" };
+        }
+        if (kind === "object" && system.includes("Interviewer")) {
+          return {
+            sufficient: true,
+            brief: {
+              thesis: "涉案资金流水与购销合同未形成闭合印证，应从轻核定涉案数额",
+              targetAudience: "合议庭",
+              keyEvidence: ["涉案金额 180 万元存疑", "已全额退赔"],
+              stance: "请求依法核减数额并从轻处罚",
+              constraints: ["严守卷宗数字与法条编号"],
+            },
+            questions: [],
+          };
+        }
+        if (kind === "object" && system.includes("Writer agent")) {
+          return {
+            rawText:
+              "一、关于涉案数额认定\n\n辩护人认为，本案公诉机关认定的 180 万元涉案数额依据尚不充分。首先，银行流水明细缺乏对应交易单据佐证；其次，抽样鉴定未严格遵循取证规范；最后，被告人已全额退赔的款项应当予以扣减。\n\n综上所述，辩护人请求合议庭依法从轻处罚。",
+          };
+        }
+        if (kind === "object" && system.includes("VoiceRewriter")) {
+          const masks = [...prompt.matchAll(/\[\[MASK_\d{3}\]\]/g)].map((m) => m[0]);
+          return {
+            rawText: `一、关于数额核减意见\n\n辩护人认为，本案涉案金额 ${masks.join(" ")} 的核算标准应当重新审查。综上所述，恳请合议庭采纳本意见。`,
+          };
+        }
+        if (kind === "object" && system.includes("EditorialCritic")) {
+          const masks = [...prompt.matchAll(/\[\[MASK_\d{3}\]\]/g)].map((m) => m[0]);
+          return {
+            issues: [],
+            revisedDraft:
+              masks.length > 0
+                ? `一、关于数额核减意见\n\n辩护人认为，本案涉案金额 ${masks.join(" ")} 的核算标准应当重新审查。综上所述，恳请合议庭采纳本意见。`
+                : "一、关于涉案数额认定\n\n辩护人认为，本案公诉机关认定的 180 万元涉案数额依据尚不充分。首先，银行流水明细缺乏对应交易单据佐证；其次，抽样鉴定未严格遵循取证规范；最后，被告人已全额退赔的款项应当予以扣减。\n\n综上所述，辩护人请求合议庭依法从轻处罚。",
+          };
+        }
+        if (kind === "object" && system.includes("BriefExtractor")) {
+          return {
+            thesis: "公诉机关指控数额缺少原始凭证印证，建议核减并从轻处罚",
+            targetAudience: "合议庭",
+            keyEvidence: ["退赔款项未核减"],
+            stance: "请求核减数额",
+            constraints: [],
+          };
+        }
+        if (kind === "object" && system.includes("forensic literary critic")) {
+          return { pickedIndex: 99, reason: "formal style consistent" };
+        }
+        if (kind === "object" && system.includes("rubric evaluator")) {
+          return {
+            voiceAuthenticity: 4.8,
+            argumentDepth: 4.5,
+            antiSlopCleanliness: 5.0,
+            channelFit: 4.8,
+            concreteSpecificity: 4.5,
+            openingHook: 4.5,
+            dimensionNotes: {},
+            topFixes: [],
+            notes: "符合正式文书规范。",
+          };
+        }
+        if (kind === "object" && system.includes("fidelity auditor")) {
+          return { passed: true, missingFacts: [], addedHallucinations: [] };
+        }
+        return "正式文书。";
+      },
+    });
+
+    const config = getDefaultConfig("/tmp/rt-formal-doc");
+    const engine = new RealTalkEngine(store, llm, config);
+
+    const profile = await engine.synthesizeProfile("defense-counsel");
+    expect(profile.register).toBe("formal_doc");
+    expect(profile.perspective).toBe("institutional");
+    expect(profile.calibration?.allowedSelfReferences).toContain("辩护人");
+    expect(profile.calibration?.exemptTerms).toContain("综上所述");
+    expect(profile.calibration?.exemptRuleIds).toContain("zh-struct-sequential-scaffolding");
+    // Exempted corpus terms must be removed from avoid list automatically
+    expect(profile.lexicon.avoid).not.toContain("综上所述");
+
+    const genRes = await engine.generate({
+      prompt: "起草一份涉及 180 万元数额争议的刑辩意见",
+      styleId: "defense-counsel",
+      channels: ["doc"],
+      mode: "instant",
+    });
+    expect(genRes.status).toBe("complete");
+    if (genRes.status === "complete") {
+      // Calibrated exempt terms ("综上所述") & institutional perspective must yield 0 slopHits!
+      expect(genRes.drafts[0]!.report.slopHits).toEqual([]);
+      expect(genRes.drafts[0]!.formatted.channel).toBe("doc");
+    }
+
+    const rewRes = await engine.personalize({
+      text: "我们认为 180.5 万元金额有误，请合议庭查明。",
+      styleId: "defense-counsel",
+      channel: "doc",
+    });
+    expect(rewRes.rewritten.rawText).toContain("180.5");
+    expect(rewRes.report.fidelity?.passed).toBe(true);
+
+    await engine.buildEvalDataset("defense-counsel", 2);
+    await engine.runEval("defense-counsel", { includeRubric: true, concurrency: 2 });
+
+    const profileCall = llm.calls.find((c) => c.system.includes("computational stylistician"));
+    const writerCall = llm.calls.find((c) => c.system.includes("Writer agent"));
+    const rewriterCall = llm.calls.find((c) => c.system.includes("VoiceRewriter"));
+    const criticCall = llm.calls.find((c) => c.system.includes("EditorialCritic"));
+    const judgeCall = llm.calls.find((c) => c.system.includes("forensic literary critic"));
+    const rubricCall = llm.calls.find((c) => c.system.includes("rubric evaluator"));
+
+    expect(profileCall?.system).toContain("formal_doc");
+    expect(writerCall?.system).toContain("中文正式文书主笔");
+    expect(rewriterCall?.system).toContain("中文正式文书风格改写专家");
+    expect(criticCall?.system).toContain("中文正式文书审稿专家");
+    expect(judgeCall?.system).toContain("formal_doc");
+    expect(rubricCall?.system).toContain("正式文书编辑 Rubric 评审");
+
     store.close();
   });
 });

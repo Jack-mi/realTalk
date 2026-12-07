@@ -5,6 +5,7 @@ import { RealTalkError } from "@realtalk/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   assertSafePublicUrl,
+  chunkCleanProse,
   ingestSamples,
   RealTalkStore,
   SqliteRetrievalService,
@@ -110,6 +111,50 @@ describe("corpus ingestion, SSRF guard & FTS5 retrieval", () => {
     await expect(
       ingestSamples(store, "bad", [{ kind: "text", content: "太短" }]),
     ).rejects.toBeInstanceOf(RealTalkError);
+    store.close();
+  });
+
+  it("joins split Chinese sentences in chunkCleanProse without inserting spurious ASCII spaces", () => {
+    const longZhPara = Array.from(
+      { length: 30 },
+      (_, i) => `这是第${i + 1}个关于大模型推理调度与显存压缩的实测结论，我们在生产环境反复验证过它的稳定性。`,
+    ).join("");
+    const chunks = chunkCleanProse(longZhPara, "zh");
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      expect(chunk.text).not.toMatch(/。\s+这是/);
+    }
+  });
+
+  it("preserves blockquotes/tables for channel=doc ingestion and splits chunks before formal section headings", async () => {
+    const store = new RealTalkStore(":memory:");
+    store.createStyle({ id: "legal", name: "辩护律师" });
+    const rawDoc = [
+      "一、关于案件事实认定",
+      "",
+      "> 依据《刑法》第六十七条之规定，犯罪以后自动投案，如实供述自己的罪行的，是自首。",
+      "",
+      "| 涉案项目 | 核定金额（万元） |",
+      "| --- | --- |",
+      "| 合同款项 | 120.5 |",
+      "",
+      "二、关于量刑从轻情节",
+      "",
+      "辩护人认为，被告人具有自首情节且已全额退赔被害人损失，应当依法从轻或者减轻处罚。",
+    ].join("\n");
+
+    const rep = await ingestSamples(store, "legal", [
+      { kind: "text", title: "brief-1", content: rawDoc, channel: "doc" },
+    ]);
+    expect(rep.added).toBe(1);
+    const docs = store.listDocuments("legal");
+    expect(docs[0]!.cleanText).toContain("依据《刑法》第六十七条之规定");
+    expect(docs[0]!.cleanText).toContain("| 合同款项 | 120.5 |");
+
+    const chunks = chunkCleanProse(docs[0]!.cleanText, "zh");
+    expect(chunks.length).toBe(2);
+    expect(chunks[0]!.text).toContain("一、关于案件事实认定");
+    expect(chunks[1]!.text.startsWith("二、关于量刑从轻情节")).toBe(true);
     store.close();
   });
 });

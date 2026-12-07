@@ -1,6 +1,12 @@
 import twitterText from "twitter-text";
-import type { Channel, ChannelSpec, FormattedChannelDraft, StyleProfile } from "../schema/index.js";
-import { countGraphemes, measureTextUnits, segmentSentences } from "../text/index.js";
+import type {
+  Channel,
+  ChannelSpec,
+  FormattedChannelDraft,
+  Lang,
+  StyleProfile,
+} from "../schema/index.js";
+import { countGraphemes, detectLang, measureTextUnits, segmentSentences } from "../text/index.js";
 
 export const CHANNEL_SPECS: Record<Channel, ChannelSpec> = {
   x: {
@@ -11,7 +17,7 @@ export const CHANNEL_SPECS: Record<Channel, ChannelSpec> = {
     threadTargetRange: [220, 270],
     hashtagRange: [0, 2],
     systemNotes:
-      "Open with a sharp thesis, counter-intuitive metric, or pointed question. Strip all Markdown. Keep each tweet self-contained and retweetable within 220-270 twitter-text weighted chars (max 280). Preserve exact model names and benchmark numbers; limit hashtags to 0-2.",
+      "Plain text only (no Markdown syntax or bullet lists). Match the author's actual post length, opening cadence, and closing habits from the StyleProfile and exemplars rather than forcing a generic thread-hook template. Preserve exact model names, numbers, and links; limit hashtags to 0-2 (0 if the author rarely uses hashtags).",
   },
   newsletter: {
     channel: "newsletter",
@@ -20,7 +26,7 @@ export const CHANNEL_SPECS: Record<Channel, ChannelSpec> = {
     recommendedRange: { min: 800, max: 2500, unit: "word" },
     splitThread: false,
     systemNotes:
-      "Standard Markdown. Start with a concrete incident or personal experiment rather than an encyclopedia definition. Use ## subheadings to advance the argument, include inline source placeholders where appropriate, and end with the author’s natural CTA.",
+      "Follow the author's StyleProfile structure, length distribution, and formatting habits. Never insert fabricated link placeholders like [source link] or (source-url). Only use headings, lists, or links if supported by the brief/profile and natural for this author. End the way the author actually ends — never append a synthetic summary or marketing CTA.",
   },
   xiaohongshu: {
     channel: "xiaohongshu",
@@ -42,7 +48,14 @@ export const CHANNEL_SPECS: Record<Channel, ChannelSpec> = {
     splitThread: false,
     maxBoldSentenceRate: 0.08,
     systemNotes:
-      "Clean standard Markdown compatible with md2wechat. Enter the core tension or benchmark result within 3-5 sentences. Use ## headings for scannability, mark image slots as <!-- 图：... -->, cap **bold** sentences at <= 8% of total sentences, and end with a thoughtful question without begging for likes/shares.",
+      "Clean Markdown following the author's StyleProfile structure, paragraph rhythm, and length distribution. Never invent <!-- 图：... --> placeholders, fabricated links, or synthetic summary headings. Keep **bold** sentences <= 8% (or lower if the author rarely bolds). End the way the author actually ends — never append hollow elevation, generic rhetorical questions, or like/share CTAs.",
+  },
+  doc: {
+    channel: "doc",
+    allowMarkdown: true,
+    splitThread: false,
+    systemNotes:
+      "Formal structured document (Markdown or plain structured sections). Match the author's real hierarchical numbering (e.g. 一、/（一）/1. or ##), citation style, statutory/financial terminology, perspective, and closing conventions from StyleProfile without forcing social-media hooks or arbitrary length caps.",
   },
 };
 
@@ -77,6 +90,82 @@ export function stripMarkdownToPlainText(markdown: string): string {
   out = out.replace(/`([^`\n]+)`/g, "$1");
   // Collapse excessive blank lines
   return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * Normalize both AI drafts and held-out scraped excerpts into an identical plain-text
+ * surface form before Blind Lineup evaluation so the judge evaluates voice/substance
+ * rather than raw Markdown tokens or scraped page boilerplate.
+ */
+export function normalizeForLineup(text: string, lang?: Lang): string {
+  const effectiveLang = lang ?? detectLang(text);
+  let out = text.replace(/\r\n/g, "\n");
+  // Normalize typographic curly quotes/apostrophes to straight ASCII so Unicode quote style never leaks
+  out = out.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"');
+  // Convert markdown links [label](url) -> label (strip raw URL syntax symmetrically)
+  out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1");
+  out = stripMarkdownToPlainText(out);
+  // Normalize list markers (- / * / •) to plain sentences/lines without markdown list syntax
+  out = out.replace(/^[ \t]*[-*•]\s+/gm, "");
+  // Strip common scraped blog/feed/WeChat standalone metadata lines
+  const lines = out.split("\n").filter((line) => {
+    const t = line.trim();
+    if (!t) return true;
+    // Standalone English date lines like "16th November 2026", "Nov 16, 2026", "2026-11-16"
+    if (
+      /^(?:posted(?:\s+on)?\s+)?(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?),?\s+\d{4}\.?$/i.test(
+        t,
+      )
+    ) {
+      return false;
+    }
+    if (/^(?:posted(?:\s+on)?\s+)?\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?Z?)?$/i.test(t)) {
+      return false;
+    }
+    // Standalone scraped nav/share/subscribe or formal-doc PDF pagination boilerplate
+    if (
+      /^(?:subscribe|share this post|read more|next post|previous post|comments|permalink|tags?:|page\s+\d+(?:\s+of\s+\d+)?|confidential|draft)$/i.test(
+        t,
+      )
+    ) {
+      return false;
+    }
+    if (/^(?:[-—–]\s*\d+\s*[-—–]|\d+\s*\/\s*\d+)$/.test(t)) {
+      return false;
+    }
+    if (effectiveLang === "zh") {
+      if (
+        /^(?:第\s*\d+\s*页(?:\s*[/共]\s*第?\s*\d+\s*页)?|机密|内部资料|仅供内部参考)$/.test(t)
+      ) {
+        return false;
+      }
+      // Chinese date/timestamp lines like "2026年12月7日", "2026年12月7日 20:00", "2026年12月7日 20:30 发表于北京"
+      if (
+        /^(?:发布于|发表于|写于|更新于)?\s*\d{4}年\d{1,2}月\d{1,2}日(?:\s+\d{1,2}:\d{2})?(?:\s*(?:发表于|发布于)\S+)?$/.test(
+          t,
+        )
+      ) {
+        return false;
+      }
+      if (/^(?:发表于|发布于|收录于合集|以下文章来源于|转载自|来源[：:]|作者[：:]|编辑[：:]|原创\s+\S+)/.test(t) && t.length <= 40) {
+        return false;
+      }
+      // Common WeChat / Zhihu / Chinese blog footer boilerplate and image placeholders
+      if (
+        /^(?:原创|点击蓝字关注.*|阅读原文|喜欢作者|赞赏|在看|转发|分享|收藏|往期推荐|往期精选|关注公众号.*|长按(?:识别)?二维码.*|扫码关注.*|\[?图片\]?|End\.?|—\s*END\s*—|完)$/i.test(
+          t,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  });
+  return lines
+    .join("\n")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 export function getTwitterWeightedLength(text: string): number {
@@ -188,7 +277,7 @@ export function formatForChannel(input: FormatChannelInput): FormattedChannelDra
 
     return {
       channel: "x",
-      rawText: split.tweets.join("\n\n"),
+      rawText: plain,
       tweets: split.tweets,
       warnings,
     };
@@ -261,6 +350,21 @@ export function formatForChannel(input: FormatChannelInput): FormattedChannelDra
       channel: "wechat",
       rawText: cleaned,
       titleOptions: titleOptions.length > 0 ? titleOptions : undefined,
+      subtitleOrDigest: input.subtitleOrDigest,
+      warnings,
+    };
+  }
+
+  if (input.channel === "doc") {
+    const cleaned = input.rawText.replace(/\r\n/g, "\n").trim();
+    if (!cleaned) {
+      warnings.push("Empty doc draft.");
+    }
+    return {
+      channel: "doc",
+      rawText: cleaned,
+      titleOptions:
+        input.titleOptions && input.titleOptions.length > 0 ? input.titleOptions : undefined,
       subtitleOrDigest: input.subtitleOrDigest,
       warnings,
     };

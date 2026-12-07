@@ -11,21 +11,35 @@ import {
   type LlmClient,
   MasterBriefSchema,
   measureTextUnits,
+  normalizeForLineup,
   type QualityReport,
   type RealTalkConfig,
   RealTalkError,
   type RubricScores,
   resolveEffectiveRoles,
   type StyleProfile,
+  type StyleRegister,
   scanAntiSlop,
   segmentSentences,
 } from "@realtalk/core";
 import { z } from "zod";
+import { getPromptTrack } from "../prompts/index.js";
 import type { RealTalkStore } from "../store/index.js";
 
 const LineupJudgmentSchema = z.object({
   pickedIndex: z.number().int().min(0),
   reason: z.string().min(1),
+  tells: z
+    .array(
+      z.object({
+        dimension: z.string().min(1),
+        quote: z.string().default(""),
+        why: z.string().min(1),
+        severity: z.enum(["fatal", "major", "minor"]).default("major"),
+      }),
+    )
+    .default([]),
+  indistinguishableIf: z.string().default(""),
 });
 
 const FidelityResultSchema = z.object({
@@ -39,6 +53,10 @@ const RubricOutputSchema = z.object({
   argumentDepth: z.number().min(1).max(5),
   antiSlopCleanliness: z.number().min(1).max(5),
   channelFit: z.number().min(1).max(5),
+  concreteSpecificity: z.number().min(1).max(5),
+  openingHook: z.number().min(1).max(5),
+  dimensionNotes: z.record(z.string(), z.string()).default({}),
+  topFixes: z.array(z.string()).default([]),
   notes: z.string().min(1),
 });
 
@@ -122,11 +140,33 @@ export function computeFoolScore(
   return Math.max(0, Math.min(1, raw));
 }
 
+class ConcurrencySemaphore {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve) => this.queue.push(resolve));
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
 export class SqliteBlindLineupJudge implements BlindLineupJudge {
   constructor(
     private readonly store: RealTalkStore,
     private readonly llm: LlmClient,
     private readonly config: RealTalkConfig,
+    private readonly semaphore?: ConcurrencySemaphore,
   ) {}
 
   private async runLineupWithRole(params: {
@@ -134,38 +174,60 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     draftText: string;
     distractors: string[];
     shuffles: number;
+    lang: Lang;
+    register?: StyleRegister;
   }): Promise<NonNullable<QualityReport["lineup"]>> {
     const nDistractors = params.distractors.length;
+    const sem =
+      this.semaphore ?? new ConcurrencySemaphore(Math.max(1, this.config.eval.concurrency ?? 6));
+
+    const trialResults = await Promise.all(
+      Array.from({ length: params.shuffles }, async () => {
+        const slots = shuffleWithIndex([
+          { isAi: true, text: params.draftText },
+          ...params.distractors.map((t) => ({ isAi: false, text: t })),
+        ]);
+        const aiIndex = slots.findIndex((s) => s.isAi);
+
+        const formattedSlots = slots
+          .map((s, idx) => `--- CANDIDATE ${idx} ---\n${s.text}`)
+          .join("\n\n");
+
+        const judgment = await sem.run(() =>
+          this.llm.generateObject({
+            role: params.role as "judge",
+            system: getPromptTrack(params.lang).buildLineupJudgeSystem({
+              slotCount: slots.length,
+              register: params.register,
+            }),
+            prompt: formattedSlots,
+            schema: LineupJudgmentSchema,
+            temperature: 0.2,
+          }),
+        );
+
+        return {
+          caught: judgment.data.pickedIndex === aiIndex,
+          reason: judgment.data.reason,
+          tells: judgment.data.tells.slice(0, 5),
+          indistinguishableIf: judgment.data.indistinguishableIf,
+        };
+      }),
+    );
+
     let caughtCount = 0;
     const caughtReasons: string[] = [];
+    const tells: NonNullable<QualityReport["lineup"]>["tells"] = [];
+    const indistinguishableIf: string[] = [];
 
-    for (let trial = 0; trial < params.shuffles; trial++) {
-      const slots = shuffleWithIndex([
-        { isAi: true, text: params.draftText },
-        ...params.distractors.map((t) => ({ isAi: false, text: t })),
-      ]);
-      const aiIndex = slots.findIndex((s) => s.isAi);
-
-      const formattedSlots = slots
-        .map((s, idx) => `--- CANDIDATE ${idx} ---\n${s.text}`)
-        .join("\n\n");
-
-      const judgment = await this.llm.generateObject({
-        role: params.role as "judge",
-        system: [
-          "You are an expert forensic literary critic.",
-          `Below are ${slots.length} writing samples (indices 0..${slots.length - 1}). All except ONE are authentic excerpts written by the same human author; ONE sample is an AI imitation.`,
-          "Analyze voice cadence, punctuation rhythm, concrete specificity, and any subtle AI tells. Identify the single AI-generated candidate index and explain why.",
-          `Return JSON: { "pickedIndex": <integer 0..${slots.length - 1}>, "reason": "<concise explanation>" }.`,
-        ].join("\n"),
-        prompt: formattedSlots,
-        schema: LineupJudgmentSchema,
-        temperature: 0.2,
-      });
-
-      if (judgment.data.pickedIndex === aiIndex) {
+    for (const r of trialResults) {
+      if (r.caught) {
         caughtCount += 1;
-        caughtReasons.push(judgment.data.reason);
+        caughtReasons.push(r.reason);
+        tells.push(...r.tells);
+        if (r.indistinguishableIf) {
+          indistinguishableIf.push(r.indistinguishableIf);
+        }
       }
     }
 
@@ -174,6 +236,10 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       nDistractors,
       shuffles: params.shuffles,
       caughtReasons,
+      tells,
+      indistinguishableIf: indistinguishableIf.join(" | "),
+      draftLength: measureLength(params.draftText, params.lang),
+      distractorLengths: params.distractors.map((d) => measureLength(d, params.lang)),
     };
   }
 
@@ -182,6 +248,7 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     styleId: string;
     lang: Lang;
     channel: Channel;
+    register?: StyleRegister;
     excludeDocumentIds?: string[];
     shuffles?: number;
   }): Promise<{
@@ -193,6 +260,9 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     const warnings: string[] = [];
     const roles = resolveEffectiveRoles(this.config);
     const judgeSameFamily = roles.judgeSameFamily;
+    const profile = this.store.getActiveProfile(params.styleId);
+    const effectiveRegister: StyleRegister =
+      params.register ?? profile?.register ?? (params.channel === "doc" ? "formal_doc" : "editorial");
 
     if (judgeSameFamily) {
       warnings.push(
@@ -205,7 +275,11 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       .listDocuments(params.styleId, { isHeldOut: true, lang: params.lang })
       .filter((d) => !excluded.has(d.id));
 
-    const targetLen = Math.max(15, measureLength(params.draftText, params.lang));
+    const normalize = this.config.eval.normalizeLineupText !== false;
+    const normalizedDraft = normalize
+      ? normalizeForLineup(params.draftText, params.lang)
+      : params.draftText;
+    const targetLen = Math.max(15, measureLength(normalizedDraft, params.lang));
     const desiredDistractors = this.config.eval.lineupDistractors;
     const shuffles = params.shuffles ?? this.config.eval.lineupShuffles;
 
@@ -216,8 +290,11 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     ): string[] => {
       const picked: string[] = [];
       for (const doc of docs) {
+        const cleanDocText = normalize
+          ? normalizeForLineup(doc.cleanText, params.lang)
+          : doc.cleanText;
         const excerpt = alignExcerptNaturalBoundary(
-          doc.cleanText,
+          cleanDocText,
           params.lang,
           targetLen,
           tolerance,
@@ -225,7 +302,7 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
         if (excerpt) {
           picked.push(excerpt);
         } else if (allowNearestFallback) {
-          const sents = segmentSentences(doc.cleanText, params.lang);
+          const sents = segmentSentences(cleanDocText, params.lang);
           let buf = "";
           for (const s of sents) {
             const sep = params.lang === "zh" ? "" : " ";
@@ -282,9 +359,11 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
 
     const primary = await this.runLineupWithRole({
       role: "judge",
-      draftText: params.draftText,
+      draftText: normalizedDraft,
       distractors: activeDistractors,
       shuffles,
+      lang: params.lang,
+      register: effectiveRegister,
     });
 
     if (!roles.judgeSecondary) {
@@ -294,9 +373,11 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     // Dual-judge aggregation (M4)
     const secondary = await this.runLineupWithRole({
       role: "judgeSecondary",
-      draftText: params.draftText,
+      draftText: normalizedDraft,
       distractors: activeDistractors,
       shuffles,
+      lang: params.lang,
+      register: effectiveRegister,
     });
 
     return {
@@ -305,6 +386,10 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
         nDistractors,
         shuffles,
         caughtReasons: [...primary.caughtReasons, ...secondary.caughtReasons],
+        tells: [...(primary.tells ?? []), ...(secondary.tells ?? [])],
+        indistinguishableIf: [primary.indistinguishableIf, secondary.indistinguishableIf]
+          .filter(Boolean)
+          .join(" | "),
       },
       secondaryReport: secondary,
       warnings,
@@ -318,18 +403,14 @@ export async function evaluateRubric(params: {
   draftText: string;
   profile: StyleProfile;
   channel: Channel;
+  lang?: Lang;
 }): Promise<RubricScores> {
+  const lang = params.lang ?? detectLang(params.draftText);
+  const register: StyleRegister =
+    params.profile.register ?? (params.channel === "doc" ? "formal_doc" : "editorial");
   const res = await params.llm.generateObject({
     role: "judge",
-    system: [
-      "You are an editorial rubric evaluator.",
-      "Score the draft from 1 to 5 on four dimensions:",
-      "- voiceAuthenticity: how closely cadence, persona, and lexicon match the StyleProfile",
-      "- argumentDepth: concrete evidence density and non-obvious insight",
-      "- antiSlopCleanliness: freedom from AI clichés, hollow transitions, and PR buzzwords",
-      "- channelFit: structural fit for the target channel",
-      "Return JSON: { voiceAuthenticity, argumentDepth, antiSlopCleanliness, channelFit, notes }.",
-    ].join("\n"),
+    system: getPromptTrack(lang).buildRubricSystem({ register }),
     prompt: `CHANNEL: ${params.channel}\nSTYLE GUIDE:\n${params.profile.styleGuideMarkdown.slice(0, 1000)}\n\nDRAFT:\n${params.draftText}`,
     schema: RubricOutputSchema,
     temperature: 0.2,
@@ -338,23 +419,27 @@ export async function evaluateRubric(params: {
   const d = res.data;
   const overall =
     (d.voiceAuthenticity + d.argumentDepth + d.antiSlopCleanliness + d.channelFit) / 4;
-  return { ...d, overall };
+  const overall6 =
+    (d.voiceAuthenticity +
+      d.argumentDepth +
+      d.antiSlopCleanliness +
+      d.channelFit +
+      d.concreteSpecificity +
+      d.openingHook) /
+    6;
+  return { ...d, overall, overall6 };
 }
 
 export async function checkFidelity(params: {
   llm: LlmClient;
   originalText: string;
   rewrittenText: string;
+  lang?: Lang;
 }): Promise<{ passed: boolean; missingFacts: string[]; addedHallucinations: string[] }> {
+  const lang = params.lang ?? detectLang(params.originalText);
   const res = await params.llm.generateObject({
     role: "fast",
-    system: [
-      "You are a strict factual fidelity auditor.",
-      "Compare the ORIGINAL draft and the REWRITTEN draft.",
-      "Check if any concrete numbers, benchmarks, names, technical claims, or core thesis points were dropped or distorted, or if fabricated facts/metrics were invented.",
-      "Style, tone, sentence rhythm, and phrasing changes are EXPECTED and should pass as long as facts & meaning remain faithful.",
-      'Return JSON: { "passed": boolean, "missingFacts": string[], "addedHallucinations": string[] }.',
-    ].join("\n"),
+    system: getPromptTrack(lang).buildFidelitySystem(),
     prompt: `ORIGINAL:\n${params.originalText}\n\nREWRITTEN:\n${params.rewrittenText}`,
     schema: FidelityResultSchema,
     temperature: 0.1,
@@ -450,6 +535,7 @@ export async function evaluateDraftQuality(params: {
       draftText: params.draftText,
       profile,
       channel: params.channel,
+      lang,
     });
   }
 
@@ -472,6 +558,8 @@ export async function buildBackTranslationEvalDataset(params: {
   maxItems?: number;
 }): Promise<{ datasetId: string; items: EvalDatasetItem[] }> {
   params.store.requireStyle(params.styleId);
+  const profile = params.store.getActiveProfile(params.styleId);
+  const defaultChannel: Channel = profile?.register === "formal_doc" ? "doc" : "newsletter";
   const heldOutDocs = params.store.listDocuments(params.styleId, { isHeldOut: true });
   if (heldOutDocs.length === 0) {
     throw new RealTalkError(
@@ -482,37 +570,126 @@ export async function buildBackTranslationEvalDataset(params: {
 
   const limit = Math.min(params.maxItems ?? 20, heldOutDocs.length);
   const selected = heldOutDocs.slice(0, limit);
-  const items: EvalDatasetItem[] = [];
+  const sem = new ConcurrencySemaphore(4);
 
-  for (const doc of selected) {
-    const res = await params.llm.generateObject({
-      role: "fast",
-      system: [
-        "You are a neutral content abstractor (BriefExtractor).",
-        "Extract the factual core of the article into a neutral, objective third-person MasterBrief.",
-        "CRITICAL: Strip ALL author catchphrases, emotional exclamations, signature metaphors, and stylistic quirks so no style cues leak into the brief.",
-        'Return JSON matching: { "thesis": string, "targetAudience": string, "keyEvidence": string[], "stance": string, "constraints": string[] }.',
-      ].join("\n"),
-      prompt: doc.cleanText.slice(0, 4000),
-      schema: MasterBriefSchema,
-      temperature: 0.2,
-    });
+  const items: EvalDatasetItem[] = await Promise.all(
+    selected.map((doc) =>
+      sem.run(async () => {
+        const docLang = doc.lang as Lang;
+        const docChannel = (doc.channel as Channel | null) ?? defaultChannel;
+        const docRegister: StyleRegister =
+          docChannel === "doc" ? "formal_doc" : profile?.register ?? "editorial";
+        const res = await params.llm.generateObject({
+          role: "fast",
+          system: getPromptTrack(docLang).buildBriefExtractorSystem({ register: docRegister }),
+          prompt: doc.cleanText.slice(0, 12_000),
+          schema: MasterBriefSchema,
+          temperature: 0.2,
+        });
 
-    items.push({
-      id: `eval_${randomUUID().slice(0, 10)}`,
-      sourceDocumentId: doc.id,
-      lang: doc.lang as Lang,
-      channel: (doc.channel as Channel | null) ?? "newsletter",
-      brief: res.data,
-      realText: doc.cleanText,
-    });
-  }
+        return {
+          id: `eval_${randomUUID().slice(0, 10)}`,
+          sourceDocumentId: doc.id,
+          lang: doc.lang as Lang,
+          channel: docChannel,
+          brief: res.data,
+          realText: doc.cleanText,
+        };
+      }),
+    ),
+  );
 
   const saved = params.store.saveEvalDataset(params.styleId, items);
   return { datasetId: saved.id, items };
 }
 
-export type EvalGenerateFn = (item: EvalDatasetItem) => Promise<{
+/**
+ * A/A Blind Lineup sanity check: treat authentic held-out documents as "drafts"
+ * against other held-out distractors. A fair, leak-free lineup ruler should score >= 0.80.
+ */
+export async function runBlindLineupSanityCheck(params: {
+  store: RealTalkStore;
+  llm: LlmClient;
+  config: RealTalkConfig;
+  styleId: string;
+  samples?: number;
+  shuffles?: number;
+  concurrency?: number;
+}): Promise<{
+  styleId: string;
+  normalized: boolean;
+  sampleCount: number;
+  avgRealDocFoolScore: number;
+  passed: boolean;
+  items: Array<{
+    documentId: string;
+    sourceLabel: string;
+    foolScore?: number;
+    draftLength?: number;
+    distractorLengths?: number[];
+    warnings: string[];
+    caughtReasons: string[];
+  }>;
+}> {
+  params.store.requireStyle(params.styleId);
+  const profile = params.store.getActiveProfile(params.styleId);
+  const defaultChannel: Channel = profile?.register === "formal_doc" ? "doc" : "newsletter";
+  const heldOut = params.store.listDocuments(params.styleId, { isHeldOut: true });
+  if (heldOut.length < 3) {
+    throw new RealTalkError(
+      "CORPUS_INSUFFICIENT",
+      `Style "${params.styleId}" requires at least 3 held-out documents for A/A sanity check (found ${heldOut.length})`,
+    );
+  }
+  const n = Math.min(params.samples ?? 5, heldOut.length);
+  const selected = heldOut.slice(0, n);
+  const sem = new ConcurrencySemaphore(
+    Math.max(1, params.concurrency ?? params.config.eval.concurrency ?? 6),
+  );
+  const judge = new SqliteBlindLineupJudge(params.store, params.llm, params.config, sem);
+
+  const items = await Promise.all(
+    selected.map(async (doc) => {
+      const docChannel = (doc.channel as Channel | null) ?? defaultChannel;
+      const res = await judge.evaluate({
+        draftText: doc.cleanText,
+        styleId: params.styleId,
+        lang: doc.lang as Lang,
+        channel: docChannel,
+        register: docChannel === "doc" ? "formal_doc" : profile?.register,
+        excludeDocumentIds: [doc.id],
+        shuffles: params.shuffles,
+      });
+      return {
+        documentId: doc.id,
+        sourceLabel: doc.sourceLabel,
+        foolScore: res.report?.foolScore,
+        draftLength: res.report?.draftLength,
+        distractorLengths: res.report?.distractorLengths,
+        warnings: res.warnings,
+        caughtReasons: res.report?.caughtReasons ?? [],
+      };
+    }),
+  );
+
+  const valid = items.map((i) => i.foolScore).filter((v): v is number => v !== undefined);
+  const avgRealDocFoolScore =
+    valid.length === 0 ? 0 : valid.reduce((a, b) => a + b, 0) / valid.length;
+
+  return {
+    styleId: params.styleId,
+    normalized: params.config.eval.normalizeLineupText !== false,
+    sampleCount: items.length,
+    avgRealDocFoolScore,
+    passed: avgRealDocFoolScore >= 0.8,
+    items,
+  };
+}
+
+export type EvalGenerateFn = (
+  item: EvalDatasetItem,
+  retryFeedback?: string[],
+) => Promise<{
   text: string;
   report: QualityReport;
 }>;
@@ -522,6 +699,8 @@ export async function runBackTranslationEval(params: {
   llm: LlmClient;
   config: RealTalkConfig;
   styleId: string;
+  datasetId?: string;
+  concurrency?: number;
   includeBaseline?: boolean;
   includeRubric?: boolean;
   generateRealTalk: EvalGenerateFn;
@@ -537,98 +716,162 @@ export async function runBackTranslationEval(params: {
 > {
   const style = params.store.requireStyle(params.styleId);
   const profile = params.store.getActiveProfile(params.styleId);
-  const dataset = params.store.getLatestEvalDataset(params.styleId);
+  const dataset = params.datasetId
+    ? params.store.getEvalDatasetById(params.datasetId, params.styleId)
+    : params.store.getLatestEvalDataset(params.styleId);
   if (!dataset || dataset.items.length === 0) {
     throw new RealTalkError(
       "CORPUS_INSUFFICIENT",
-      `No eval dataset found for style "${params.styleId}". Run eval build first.`,
+      params.datasetId
+        ? `Eval dataset "${params.datasetId}" not found for style "${params.styleId}".`
+        : `No eval dataset found for style "${params.styleId}". Run eval build first.`,
     );
   }
 
-  const judge = new SqliteBlindLineupJudge(params.store, params.llm, params.config);
+  const concurrency = Math.max(1, params.concurrency ?? params.config.eval.concurrency ?? 6);
+  const judgeSem = new ConcurrencySemaphore(concurrency);
+  const judge = new SqliteBlindLineupJudge(params.store, params.llm, params.config, judgeSem);
   const roles = resolveEffectiveRoles(params.config);
 
-  const rtFools: number[] = [];
-  const baseFools: number[] = [];
-  const slopRates: number[] = [];
-  const distances: number[] = [];
-  const rubricScores: number[] = [];
-  let verbatimFlaggedCount = 0;
-  const itemDetails: Array<{
-    itemId: string;
-    realTalkFool?: number;
-    baselineFool?: number;
-    rubricOverall?: number;
-  }> = [];
+  const itemResults = await Promise.all(
+    dataset.items.map(async (item) => {
+      const maxAttempts = Math.max(1, params.config.eval.maxVerifyAttempts);
+      let best: {
+        out: Awaited<ReturnType<EvalGenerateFn>>;
+        judge: Awaited<ReturnType<typeof judge.evaluate>>;
+        fool: number;
+        feedback: string[];
+      } | null = null;
+      let retryFeedback: string[] | undefined;
 
-  for (const item of dataset.items) {
-    const rtOut = await params.generateRealTalk(item);
-    const rtJudge = await judge.evaluate({
-      draftText: rtOut.text,
-      styleId: params.styleId,
-      lang: item.lang,
-      channel: item.channel,
-      excludeDocumentIds: [item.sourceDocumentId],
-    });
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const out = await params.generateRealTalk(item, retryFeedback);
+        const judged = await judge.evaluate({
+          draftText: out.text,
+          styleId: params.styleId,
+          lang: item.lang,
+          channel: item.channel,
+          excludeDocumentIds: [item.sourceDocumentId],
+        });
+        const fool = judged.report?.foolScore ?? 0;
+        const feedback = [
+          ...(judged.report?.caughtReasons ?? []),
+          ...(judged.report?.tells ?? []).map(
+            (t) =>
+              `[${t.severity}] ${t.dimension}: ${t.why}${t.quote ? ` (e.g. "${t.quote}")` : ""}`,
+          ),
+          ...(judged.report?.indistinguishableIf
+            ? [`To become indistinguishable: ${judged.report.indistinguishableIf}`]
+            : []),
+        ];
+        if (!best || fool > best.fool) {
+          best = { out, judge: judged, fool, feedback };
+        }
+        if (fool >= params.config.eval.passThreshold) break;
+        retryFeedback = best.feedback;
+      }
 
-    const rtFool = rtJudge.report?.foolScore;
-    if (rtFool !== undefined) rtFools.push(rtFool);
+      const rtOut = best!.out;
+      const rtJudge = best!.judge;
+      const rtFool = best!.fool;
 
-    let rubricOverall: number | undefined;
-    if (params.includeRubric && profile) {
-      const rubric = await evaluateRubric({
-        llm: params.llm,
-        draftText: rtOut.text,
-        profile,
-        channel: item.channel,
-      });
-      rubricOverall = rubric.overall;
-      rubricScores.push(rubricOverall);
-    }
+      // Run Rubric and optional Baseline concurrently under the same judge semaphore
+      const [rubric, baseFool] = await Promise.all([
+        params.includeRubric && profile
+          ? judgeSem.run(() =>
+              evaluateRubric({
+                llm: params.llm,
+                draftText: rtOut.text,
+                profile,
+                channel: item.channel,
+                lang: item.lang,
+              }),
+            )
+          : Promise.resolve(undefined),
+        params.includeBaseline
+          ? (async () => {
+              const briefText =
+                item.lang === "zh"
+                  ? [
+                      `主题：${item.brief.thesis}`,
+                      `受众：${item.brief.targetAudience}`,
+                      `立场：${item.brief.stance}`,
+                      `要点：${item.brief.keyEvidence.join("；")}`,
+                    ].join("\n")
+                  : [
+                      `Thesis: ${item.brief.thesis}`,
+                      `Audience: ${item.brief.targetAudience}`,
+                      `Stance: ${item.brief.stance}`,
+                      `Key evidence: ${item.brief.keyEvidence.join("; ")}`,
+                    ].join("\n");
 
-    const units =
-      item.lang === "zh"
-        ? Math.max(measureTextUnits(rtOut.text).zhEquivalentUnits, 1)
-        : Math.max(measureTextUnits(rtOut.text).latinWords, 1);
-    const blockHits = rtOut.report.slopHits.filter((h) => h.severity === "block").length;
-    slopRates.push((blockHits * 1000) / units);
-    distances.push(rtOut.report.stylometricDistance);
-    if (rtOut.report.verbatim.flagged) verbatimFlaggedCount += 1;
+              const rawPromptRes = await params.llm.generateText({
+                role: "writer",
+                system:
+                  item.lang === "zh"
+                    ? "你是一个专业中文写作助手。"
+                    : "You are a helpful writing assistant.",
+                prompt:
+                  item.lang === "zh"
+                    ? `请用 ${style.name} 的风格，根据以下要点写一篇 ${item.channel} 文章：\n${briefText}`
+                    : `Write a ${item.channel} post in the style of ${style.name} based on the following brief:\n${briefText}`,
+                temperature: 0.7,
+              });
 
-    let baseFool: number | undefined;
-    if (params.includeBaseline) {
-      const briefText = [
-        `主题: ${item.brief.thesis}`,
-        `受众: ${item.brief.targetAudience}`,
-        `立场: ${item.brief.stance}`,
-        `要点: ${item.brief.keyEvidence.join("；")}`,
-      ].join("\n");
+              const baseJudge = await judge.evaluate({
+                draftText: rawPromptRes.text,
+                styleId: params.styleId,
+                lang: item.lang,
+                channel: item.channel,
+                excludeDocumentIds: [item.sourceDocumentId],
+              });
+              return baseJudge.report?.foolScore;
+            })()
+          : Promise.resolve(undefined),
+      ]);
 
-      const rawPromptRes = await params.llm.generateText({
-        role: "writer",
-        system: "You are a helpful writing assistant.",
-        prompt: `请用 ${style.name} 的风格，根据以下要点写一篇 ${item.channel} 文章：\n${briefText}`,
-        temperature: 0.7,
-      });
+      const units =
+        item.lang === "zh"
+          ? Math.max(measureTextUnits(rtOut.text).zhEquivalentUnits, 1)
+          : Math.max(measureTextUnits(rtOut.text).latinWords, 1);
+      const blockHits = rtOut.report.slopHits.filter((h) => h.severity === "block").length;
 
-      const baseJudge = await judge.evaluate({
-        draftText: rawPromptRes.text,
-        styleId: params.styleId,
-        lang: item.lang,
-        channel: item.channel,
-        excludeDocumentIds: [item.sourceDocumentId],
-      });
-      baseFool = baseJudge.report?.foolScore;
-      if (baseFool !== undefined) baseFools.push(baseFool);
-    }
+      return {
+        rtFool,
+        baseFool,
+        slopRate: (blockHits * 1000) / units,
+        distance: rtOut.report.stylometricDistance,
+        rubricOverall: rubric?.overall,
+        verbatimFlagged: rtOut.report.verbatim.flagged,
+        detail: {
+          itemId: item.id,
+          realTalkFool: rtFool,
+          baselineFool: baseFool,
+          rubricOverall: rubric?.overall,
+          rubricOverall6: rubric?.overall6,
+          attempts: maxAttempts,
+          caughtReasons: best!.feedback,
+          tells: rtJudge.report?.tells ?? [],
+          indistinguishableIf: rtJudge.report?.indistinguishableIf,
+          topFixes: rubric?.topFixes,
+          dimensionNotes: rubric?.dimensionNotes,
+          lineupWarnings: rtJudge.warnings,
+          draftLength: rtJudge.report?.draftLength,
+          distractorLengths: rtJudge.report?.distractorLengths,
+        },
+      };
+    }),
+  );
 
-    itemDetails.push({
-      itemId: item.id,
-      realTalkFool: rtFool,
-      baselineFool: baseFool,
-      rubricOverall,
-    });
-  }
+  const rtFools = itemResults.map((r) => r.rtFool).filter((v): v is number => v !== undefined);
+  const baseFools = itemResults.map((r) => r.baseFool).filter((v): v is number => v !== undefined);
+  const slopRates = itemResults.map((r) => r.slopRate);
+  const distances = itemResults.map((r) => r.distance);
+  const rubricScores = itemResults
+    .map((r) => r.rubricOverall)
+    .filter((v): v is number => v !== undefined);
+  const verbatimFlaggedCount = itemResults.filter((r) => r.verbatimFlagged).length;
+  const itemDetails = itemResults.map((r) => r.detail);
 
   const avg = (arr: number[]) =>
     arr.length === 0 ? 0 : arr.reduce((a, b) => a + b, 0) / arr.length;

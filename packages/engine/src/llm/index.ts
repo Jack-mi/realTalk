@@ -1,3 +1,4 @@
+import http from "node:http";
 import {
   type AgentRole,
   inferModelFamily,
@@ -16,7 +17,11 @@ import type { RealTalkStore } from "../store/index.js";
 
 export function extractJsonFromText(raw: string): unknown {
   const trimmed = raw.trim();
-  const fenceMatch = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)```/i);
+  // Only unwrap a fence that wraps the whole reply; a ```bash block inside a JSON
+  // string value must not be mistaken for the JSON envelope.
+  const fenceMatch = trimmed.startsWith("```")
+    ? trimmed.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```\s*$/)
+    : null;
   const candidate = fenceMatch ? fenceMatch[1]!.trim() : trimmed;
 
   try {
@@ -32,8 +37,18 @@ export function extractJsonFromText(raw: string): unknown {
     if (firstArr !== -1 && lastArr > firstArr) {
       return JSON.parse(candidate.slice(firstArr, lastArr + 1));
     }
+    let parseError = "unknown";
+    try {
+      JSON.parse(candidate);
+    } catch (err) {
+      parseError = err instanceof Error ? err.message : String(err);
+    }
     throw new RealTalkError("VALIDATION_ERROR", "LLM output did not contain valid JSON", {
       preview: raw.slice(0, 200),
+      tail: raw.slice(-200),
+      length: raw.length,
+      parseError,
+      raw: raw.slice(0, 20_000),
     });
   }
 }
@@ -42,9 +57,102 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isLocalHttpUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Native node:http fetch adapter for local gateways with long reasoning calls (>300s),
+ * avoiding Node's undici default 300s HeadersTimeoutError and always sending Content-Length.
+ */
+function localNodeHttpFetch(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const bodyStr = typeof init?.body === "string" ? init.body : undefined;
+    const bodyBuf = bodyStr !== undefined ? Buffer.from(bodyStr, "utf8") : undefined;
+    const headers: Record<string, string> = {};
+    if (init?.headers && typeof init.headers === "object" && !Array.isArray(init.headers)) {
+      for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+        if (v !== undefined) headers[k] = String(v);
+      }
+    }
+    if (bodyBuf) {
+      headers["content-length"] = String(bodyBuf.length);
+    }
+
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || 80,
+        path: parsed.pathname + parsed.search,
+        method: init?.method ?? "GET",
+        headers,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          const status = res.statusCode ?? 0;
+          resolve(
+            new Response(text, {
+              status,
+              headers: { "content-type": String(res.headers["content-type"] ?? "application/json") },
+            }),
+          );
+        });
+        res.on("error", reject);
+      },
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Local HTTP request timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", reject);
+
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        req.destroy(new Error("This operation was aborted"));
+        return;
+      }
+      init.signal.addEventListener(
+        "abort",
+        () => {
+          req.destroy(new Error("This operation was aborted"));
+        },
+        { once: true },
+      );
+    }
+
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+function describeJsonFailure(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const details =
+    err && typeof err === "object" && "details" in err
+      ? (err as { details?: Record<string, unknown> }).details
+      : undefined;
+  const parseError = typeof details?.parseError === "string" ? details.parseError : undefined;
+  return parseError ? `${message} (${parseError})` : message;
+}
+
 export class HttpLlmClient implements LlmClient {
   private readonly env: NodeJS.ProcessEnv;
   private readonly fetchImpl: typeof fetch;
+  private readonly hasCustomFetch: boolean;
   private readonly retryBaseMs: number;
   private readonly requestTimeoutMs: number;
   private readonly store?: RealTalkStore;
@@ -62,9 +170,13 @@ export class HttpLlmClient implements LlmClient {
     } = {},
   ) {
     this.env = options.env ?? process.env;
+    this.hasCustomFetch = Boolean(options.fetchImpl);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.retryBaseMs = options.retryBaseMs ?? 800;
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
+    const envTimeoutMs = Number(this.env.REALTALK_LLM_TIMEOUT_MS);
+    this.requestTimeoutMs =
+      options.requestTimeoutMs ??
+      (Number.isFinite(envTimeoutMs) && envTimeoutMs > 0 ? envTimeoutMs : 60_000);
     this.store = options.store;
     this.operationLabel = options.operationLabel ?? "llm";
   }
@@ -148,6 +260,13 @@ export class HttpLlmClient implements LlmClient {
     return headers;
   }
 
+  private doFetch(url: string, init: RequestInit): Promise<Response> {
+    if (!this.hasCustomFetch && this.requestTimeoutMs > 250_000 && isLocalHttpUrl(url)) {
+      return localNodeHttpFetch(url, init, this.requestTimeoutMs);
+    }
+    return this.fetchImpl(url, init);
+  }
+
   private async fetchJsonWithRetry<J>(fn: (signal: AbortSignal) => Promise<Response>): Promise<J> {
     let lastStatus = 0;
     let lastError: unknown;
@@ -196,22 +315,29 @@ export class HttpLlmClient implements LlmClient {
   }
 
   async generateObject<T>(params: LlmGenerateParams<T>): Promise<LlmResult<T>> {
-    const rawResult = await this.invokeRaw(
-      {
-        ...params,
-        system: `${params.system}\n\nIMPORTANT: Return ONLY a valid JSON object matching the requested schema. Do not include markdown prose outside the JSON.`,
-      },
-      true,
-    );
-    const parsedJson = extractJsonFromText(rawResult.text);
-    const data = params.schema ? params.schema.parse(parsedJson) : (parsedJson as T);
-    return {
-      data,
-      text: rawResult.text,
-      model: rawResult.model,
-      family: rawResult.family,
-      usage: rawResult.usage,
-    };
+    const baseSystem = `${params.system}\n\nIMPORTANT: Return ONLY a valid JSON object matching the requested schema. Do not include markdown prose outside the JSON.`;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const system =
+        attempt === 0
+          ? baseSystem
+          : `${baseSystem}\n\nYour previous reply was rejected: ${describeJsonFailure(lastError)}\nReturn the complete JSON object again, including every required key. Inside string values, escape every double quote as \\" and every newline as \\n — never emit a raw quote or raw line break inside a string.`;
+      const rawResult = await this.invokeRaw({ ...params, system }, true);
+      try {
+        const parsedJson = extractJsonFromText(rawResult.text);
+        const data = params.schema ? params.schema.parse(parsedJson) : (parsedJson as T);
+        return {
+          data,
+          text: rawResult.text,
+          model: rawResult.model,
+          family: rawResult.family,
+          usage: rawResult.usage,
+        };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw lastError;
   }
 
   async embed(texts: string[]): Promise<number[][]> {
@@ -314,6 +440,12 @@ export class HttpLlmClient implements LlmClient {
           { role: "user", content: params.prompt },
         ],
       };
+      if (binding.maxTokens) {
+        body.max_tokens = binding.maxTokens;
+      }
+      if (binding.reasoningEffort) {
+        body.reasoning = { effort: binding.reasoningEffort };
+      }
       if (expectJson) {
         body.response_format = { type: "json_object" };
       }
@@ -324,7 +456,7 @@ export class HttpLlmClient implements LlmClient {
         choices?: Array<{ message?: { content?: string } }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       }>((signal) =>
-        this.fetchImpl(`${baseUrl}/chat/completions`, {
+        this.doFetch(`${baseUrl}/chat/completions`, {
           method: "POST",
           headers,
           body: JSON.stringify(body),

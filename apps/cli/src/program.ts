@@ -158,7 +158,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
       const payload = {
         ...health,
         supportedProviders: ["openai", "google-gemini", "openrouter"],
-        supportedChannels: ["x", "newsletter", "xiaohongshu", "wechat"],
+        supportedChannels: ["x", "newsletter", "xiaohongshu", "wechat", "doc"],
         supportedLanguages: ["zh", "en"],
       };
       outputResult(
@@ -266,7 +266,21 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
             `Docs: ${payload.corpusDocs} train / ${payload.heldOutDocs} held-out`,
             `Languages: ${payload.languages.join(", ") || "none"}`,
             profile
-              ? `Profile v${profile.version} (confidence: ${profile.provenance.confidence}, model: ${profile.provenance.extractorModel})`
+              ? [
+                  `Profile v${profile.version} (confidence: ${profile.provenance.confidence}, model: ${profile.provenance.extractorModel})`,
+                  `Register: ${profile.register ?? "editorial"} | Perspective: ${profile.perspective ?? "first_person"}`,
+                  profile.calibration?.allowedSelfReferences.length
+                    ? `Allowed Self-References: ${profile.calibration.allowedSelfReferences.join(", ")}`
+                    : undefined,
+                  profile.calibration?.exemptTerms.length
+                    ? `Calibrated Exempt Terms: ${profile.calibration.exemptTerms.join(", ")}`
+                    : undefined,
+                  profile.calibration?.exemptRuleIds.length
+                    ? `Calibrated Exempt Rules: ${profile.calibration.exemptRuleIds.join(", ")}`
+                    : undefined,
+                ]
+                  .filter(Boolean)
+                  .join("\n")
               : "Profile: not synthesized yet (run `rt style build <id>`)",
           ].join("\n"),
         );
@@ -283,7 +297,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .option("--rss <feedUrl>", "RSS/Atom feed URL")
     .option("--site <siteUrl>", "Incremental site/sitemap crawler URL (SSRF-guarded)")
     .option("--limit <n>", "Max RSS/site items to ingest", (v) => Number.parseInt(v, 10))
-    .option("-c, --channel <channel>", "Channel tag (x, newsletter, xiaohongshu, wechat)")
+    .option("-c, --channel <channel>", "Channel tag (x, newsletter, xiaohongshu, wechat, doc)")
     .action(
       async (
         styleId: string,
@@ -328,13 +342,15 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
   styleCmd
     .command("build <styleId>")
     .description("Synthesize or refresh the active StyleProfile from training corpus")
-    .action(async (styleId: string) => {
+    .option("--register <mode>", "Register calibration mode (auto, editorial, formal_doc)", "auto")
+    .action(async (styleId: string, opts: { register?: string }) => {
       await withEngine("style:build", async ({ engine, json }) => {
-        const profile = await engine.synthesizeProfile(styleId);
+        const registerMode = z.enum(["auto", "editorial", "formal_doc"]).parse(opts.register ?? "auto");
+        const profile = await engine.synthesizeProfile(styleId, { register: registerMode });
         outputResult(
           json,
           profile,
-          `Built profile v${profile.version} for "${profile.id}" (confidence=${profile.provenance.confidence}, docs=${profile.provenance.corpusDocs})`,
+          `Built profile v${profile.version} for "${profile.id}" (register=${profile.register ?? "editorial"}, perspective=${profile.perspective ?? "first_person"}, confidence=${profile.provenance.confidence}, docs=${profile.provenance.corpusDocs})`,
         );
       });
     });
@@ -602,7 +618,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .requiredOption("-s, --style <styleId>", "Target style ID")
     .requiredOption(
       "-c, --channel <channels...>",
-      "Target channels (x, newsletter, xiaohongshu, wechat)",
+      "Target channels (x, newsletter, xiaohongshu, wechat, doc)",
     )
     .option("--mode <mode>", "interactive | instant", "instant")
     .option("--verify", "Run online Blind Lineup verification", false)
@@ -873,36 +889,86 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
 
   evalCmd
     .command("run <styleId>")
-    .description("Run back-translation evaluation on the latest eval dataset")
+    .description("Run back-translation evaluation on an eval dataset (default: latest)")
     .option("--baseline", "Compare against raw zero-shot prompt baseline", false)
-    .option("--rubric", "Score each item with 4-dimension Rubric", false)
-    .action(async (styleId: string, opts: { baseline?: boolean; rubric?: boolean }) => {
-      await withEngine("eval:run", async ({ engine, json }) => {
-        const report = await engine.runEval(styleId, {
-          includeBaseline: opts.baseline,
-          includeRubric: opts.rubric,
+    .option("--rubric", "Score each item with 6-dimension Rubric", false)
+    .option("--dataset <datasetId>", "Run against a specific frozen eval dataset ID")
+    .option(
+      "--concurrency <n>",
+      "Max concurrent judge/eval calls",
+      (v) => Number.parseInt(v, 10),
+    )
+    .action(
+      async (
+        styleId: string,
+        opts: { baseline?: boolean; rubric?: boolean; dataset?: string; concurrency?: number },
+      ) => {
+        await withEngine("eval:run", async ({ engine, json }) => {
+          const report = await engine.runEval(styleId, {
+            includeBaseline: opts.baseline,
+            includeRubric: opts.rubric,
+            datasetId: opts.dataset,
+            concurrency: opts.concurrency,
+          });
+          outputResult(
+            json,
+            report,
+            [
+              `Eval Run ${report.runId} (model: ${report.modelId}):`,
+              report.baselineAvgFoolScore !== undefined
+                ? `  Baseline avg foolScore : ${report.baselineAvgFoolScore.toFixed(3)}`
+                : undefined,
+              `  realTalk avg foolScore : ${report.realTalkAvgFoolScore.toFixed(3)}`,
+              report.avgRubricScore !== undefined
+                ? `  Avg Rubric score       : ${report.avgRubricScore.toFixed(2)}/5`
+                : undefined,
+              `  Avg slop / 1k          : ${report.avgSlopPer1k.toFixed(2)}`,
+              `  Avg stylometric dist   : ${report.avgStylometricDistance.toFixed(3)}`,
+              `  Verbatim flagged count : ${report.verbatimFlaggedCount}`,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          );
         });
-        outputResult(
-          json,
-          report,
-          [
-            `Eval Run ${report.runId} (model: ${report.modelId}):`,
-            report.baselineAvgFoolScore !== undefined
-              ? `  Baseline avg foolScore : ${report.baselineAvgFoolScore.toFixed(3)}`
-              : undefined,
-            `  realTalk avg foolScore : ${report.realTalkAvgFoolScore.toFixed(3)}`,
-            report.avgRubricScore !== undefined
-              ? `  Avg Rubric score       : ${report.avgRubricScore.toFixed(2)}/5`
-              : undefined,
-            `  Avg slop / 1k          : ${report.avgSlopPer1k.toFixed(2)}`,
-            `  Avg stylometric dist   : ${report.avgStylometricDistance.toFixed(3)}`,
-            `  Verbatim flagged count : ${report.verbatimFlaggedCount}`,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        );
-      });
-    });
+      },
+    );
+
+  evalCmd
+    .command("sanity <styleId>")
+    .description("Run A/A Blind Lineup sanity check using authentic held-out docs as drafts")
+    .option("--samples <n>", "Number of held-out docs to test", (v) => Number.parseInt(v, 10), 5)
+    .option("--shuffles <n>", "Shuffles per doc", (v) => Number.parseInt(v, 10))
+    .option(
+      "--concurrency <n>",
+      "Max concurrent judge calls",
+      (v) => Number.parseInt(v, 10),
+    )
+    .action(
+      async (
+        styleId: string,
+        opts: { samples: number; shuffles?: number; concurrency?: number },
+      ) => {
+        await withEngine("eval:sanity", async ({ engine, json }) => {
+          const res = await engine.runEvalSanityCheck(styleId, {
+            samples: opts.samples,
+            shuffles: opts.shuffles,
+            concurrency: opts.concurrency,
+          });
+          outputResult(
+            json,
+            res,
+            [
+              `A/A Sanity Check (${res.styleId}, normalized=${res.normalized}, samples=${res.sampleCount}):`,
+              `  avgRealDocFoolScore : ${res.avgRealDocFoolScore.toFixed(3)} (${res.passed ? "PASS >= 0.80" : "WARN < 0.80"})`,
+              ...res.items.map(
+                (i) =>
+                  `  - ${i.sourceLabel}: fool=${i.foolScore?.toFixed(3) ?? "n/a"} len=${i.draftLength ?? "?"} distractors=[${(i.distractorLengths ?? []).join(",")}]`,
+              ),
+            ].join("\n"),
+          );
+        });
+      },
+    );
 
   evalCmd
     .command("history <styleId>")

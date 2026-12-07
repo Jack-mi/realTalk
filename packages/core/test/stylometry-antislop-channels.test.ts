@@ -6,7 +6,9 @@ import {
   computeStylometricDistance,
   computeZhMeasurements,
   formatForChannel,
+  getChannelSpec,
   getTwitterWeightedLength,
+  normalizeForLineup,
   type StyleProfile,
   scanAntiSlop,
 } from "../src/index.js";
@@ -78,6 +80,77 @@ describe("antislop & deterministic top-edit", () => {
     expect(ruleIds).toContain("zh-slop-metaphors");
     // zh-struct-not-but has maxPerDoc: 1, so only the 2nd match triggers!
     expect(findingsSlop.filter((f) => f.ruleId === "zh-struct-not-but")).toHaveLength(1);
+
+    const translationeseZh =
+      "在这个快速变化的时代，这个方案无疑很亮眼。首先，我们在八卡集群上把长尾延迟压到了十毫秒以内。其次，我们把显存峰值直接砍掉了接近一半的开销。最后，我们验证了整体吞吐量提升非常稳定。";
+    const transFindings = scanAntiSlop({
+      text: translationeseZh,
+      lang: "zh",
+      channel: "wechat",
+    });
+    expect(
+      transFindings.some(
+        (f) => f.ruleId === "zh-slop-translationese" && f.severity === "block",
+      ),
+    ).toBe(true);
+    expect(
+      transFindings.some(
+        (f) => f.ruleId === "zh-struct-sequential-scaffolding" && f.severity === "warn",
+      ),
+    ).toBe(true);
+
+    // Term-level calibration exempts "综上所述" while still blocking "值得注意的是" in the same rule
+    const calibratedProfile: StyleProfile = {
+      id: "legal-style",
+      version: 1,
+      author: { name: "张律师", isSelf: false },
+      languages: ["zh"],
+      measurements: {},
+      voice: {
+        formal_casual: 2,
+        technical_accessible: 4,
+        serious_playful: 1,
+        concise_elaborate: 6,
+        reserved_expressive: 3,
+      },
+      lexicon: { signature: ["辩护人认为"], preferred: [], avoid: [] },
+      templates: { hooks: [], transitions: [], closers: [], argumentMoves: [] },
+      styleGuideMarkdown: "# Legal Style",
+      register: "formal_doc",
+      perspective: "institutional",
+      calibration: {
+        exemptRuleIds: ["zh-struct-sequential-scaffolding"],
+        exemptTerms: ["综上所述"],
+        allowedSelfReferences: ["辩护人"],
+      },
+      provenance: {
+        corpusDocs: 10,
+        heldOutDocs: 2,
+        confidence: "low",
+        builtAt: new Date().toISOString(),
+        extractorModel: "mock",
+      },
+    };
+    const legalDraft =
+      "值得注意的是，本案事实尚存疑点。首先，证据链不完整；其次，取证程序存疑；最后，金额计算有误。综上所述，辩护人建议依法改判。";
+    const legalFindings = scanAntiSlop({
+      text: legalDraft,
+      lang: "zh",
+      channel: "wechat",
+      profile: calibratedProfile,
+    });
+    expect(legalFindings.some((f) => f.matchedText.includes("值得注意的是"))).toBe(true);
+    expect(legalFindings.some((f) => f.matchedText.includes("综上所述"))).toBe(false);
+    expect(legalFindings.some((f) => f.ruleId === "zh-struct-sequential-scaffolding")).toBe(false);
+
+    // Deterministic top-edit preserves calibrated "综上所述" while removing "值得注意的是"
+    const detLegal = applyDeterministicFixes({
+      text: "值得注意的是，事实证据不足。综上所述，请求法院依法裁判。",
+      lang: "zh",
+      profile: calibratedProfile,
+    });
+    expect(detLegal.fixedText).not.toContain("值得注意的是");
+    expect(detLegal.fixedText).toContain("综上所述");
   });
 
   it("respects baseline-calibrated em-dash exemption and deletes sentence-leading openers safely", () => {
@@ -185,5 +258,110 @@ describe("channel formatting", () => {
     const tooBold = "**第一句。**\n\n**第二句。**\n\n第三句。";
     const res = formatForChannel({ channel: "wechat", rawText: tooBold });
     expect(res.warnings.some((w) => w.includes("bold sentence rate"))).toBe(true);
+  });
+
+  it("normalizes markdown drafts and scraped blog excerpts identically for Blind Lineup", () => {
+    const mdDraft =
+      "## Release\n\n- Added **fast mode** via [datasette-llm](https://example.com/dl).\n- Tested locally.";
+    const scrapedExcerpt =
+      "16th November 2026\n\nRelease\n\nAdded fast mode via datasette-llm.\nTested locally.\n\nSubscribe";
+    const normDraft = normalizeForLineup(mdDraft);
+    const normScraped = normalizeForLineup(scrapedExcerpt);
+    expect(normDraft).toBe(normScraped);
+    expect(normDraft).not.toContain("##");
+    expect(normDraft).not.toContain("https://");
+    expect(normScraped).not.toContain("16th November 2026");
+    expect(normScraped).not.toContain("Subscribe");
+  });
+
+  it("keeps newsletter and wechat channel specs free of fabricated placeholders or synthetic CTA instructions", () => {
+    const spec = getChannelSpec("newsletter");
+    expect(spec.systemNotes).not.toContain("include inline source placeholders");
+    expect(spec.systemNotes).not.toContain("Use ## subheadings");
+    expect(spec.systemNotes).not.toContain("end with the author’s natural CTA");
+
+    const wechatSpec = getChannelSpec("wechat");
+    expect(wechatSpec.systemNotes).toContain("Never invent <!-- 图：... -->");
+    expect(wechatSpec.systemNotes).not.toContain("suggest image/diagram placeholders");
+    expect(wechatSpec.systemNotes).not.toContain("ending with an engaging discussion question");
+  });
+
+  it("normalizes Chinese WeChat scraped articles and Markdown drafts identically for Blind Lineup", () => {
+    const zhDraft =
+      "## 架构复盘\n\n- 我们在 **H800** 上重构了 [调度引擎](https://example.com/sched)。\n- P95 延迟从 120ms 降到 18ms。";
+    const zhScraped = [
+      "原创 张三 AI工程笔记",
+      "2026年12月7日 20:30 发表于北京",
+      "收录于合集 #AI基础设施",
+      "",
+      "架构复盘",
+      "",
+      "我们在 H800 上重构了 调度引擎。",
+      "P95 延迟从 120ms 降到 18ms。",
+      "",
+      "[图片]",
+      "点击蓝字关注我们",
+      "往期推荐",
+      "喜欢作者",
+      "阅读原文",
+      "完",
+    ].join("\n");
+
+    const normDraft = normalizeForLineup(zhDraft, "zh");
+    const normScraped = normalizeForLineup(zhScraped, "zh");
+    expect(normDraft).toBe(normScraped);
+    expect(normScraped).not.toContain("2026年12月7日");
+    expect(normScraped).not.toContain("阅读原文");
+    expect(normScraped).not.toContain("[图片]");
+    expect(normScraped).not.toContain("收录于合集");
+  });
+
+  it("computes docLengthStats and structuralRates in bilingual measurements", () => {
+    const en = computeEnMeasurements([
+      "## Title\n\nShort note with five words.",
+      "A longer post with several sentences and ten more words right here.",
+      "- Bullet one\n- Bullet two\n\n```js\nconst x = 1;\n```",
+    ]);
+    expect(en.docLengthWords?.p50).toBeGreaterThan(0);
+    expect(en.docLengthWords?.p25).toBeLessThanOrEqual(en.docLengthWords!.p75);
+    expect(en.structuralRates?.subheadingRate).toBeCloseTo(1 / 3, 4);
+    expect(en.structuralRates?.listRate).toBeCloseTo(1 / 3, 4);
+    expect(en.structuralRates?.codeBlockRate).toBeCloseTo(1 / 3, 4);
+  });
+
+  it("supports doc channel formatting and strips PDF pagination noise in normalizeForLineup", () => {
+    const docSpec = getChannelSpec("doc");
+    expect(docSpec.allowMarkdown).toBe(true);
+    const formatted = formatForChannel({
+      channel: "doc",
+      rawText: "一、事实认定\n\n| 项目 | 金额 |\n| --- | --- |\n| 营收 | 10亿元 |",
+    });
+    expect(formatted.warnings).toEqual([]);
+    expect(formatted.rawText).toContain("| 营收 | 10亿元 |");
+
+    const pdfScraped = [
+      "机密",
+      "一、经营业绩概览",
+      "",
+      "报告期内本公司实现营业收入 12.5 亿元。",
+      "第 1 页 共 10 页",
+      "- 2 -",
+      "Page 3 of 10",
+      "CONFIDENTIAL",
+    ].join("\n");
+    const norm = normalizeForLineup(pdfScraped, "zh");
+    expect(norm).toContain("一、经营业绩概览");
+    expect(norm).not.toContain("第 1 页");
+    expect(norm).not.toContain("- 2 -");
+    expect(norm).not.toContain("Page 3 of 10");
+    expect(norm).not.toContain("CONFIDENTIAL");
+    expect(norm).not.toContain("机密");
+  });
+
+  it("ignores markdown table separators and pipes during stylometry measurements", () => {
+    const meas = computeZhMeasurements([
+      "| 指标 | 数值 |\n| --- | --- |\n| 营业收入 | 10亿元 |\n\n报告期内本公司利润稳步增长。",
+    ]);
+    expect(meas.cjkPunctPurity.mean).toBe(1);
   });
 });

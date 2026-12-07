@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import type { Channel, Lang, MaskedDocument, ProseVerdict } from "../schema/index.js";
+import type {
+  Channel,
+  Lang,
+  MaskedDocument,
+  ProseVerdict,
+  StylePerspective,
+} from "../schema/index.js";
 
 const HAN_RE = /\p{Script=Han}/gu;
 const LATIN_WORD_RE = /[A-Za-z][A-Za-z0-9'_-]*/g;
@@ -33,12 +39,21 @@ export function stripFrontmatter(raw: string): string {
   return normalized.slice(endIdx + 5).trimStart();
 }
 
+export interface ExtractCleanProseOptions {
+  preserveBlockquotes?: boolean;
+  preserveTables?: boolean;
+}
+
 /**
  * Extract clean prose for corpus ingestion and stylometry by removing non-prose blocks:
- * fenced code, inline code, images/base64, markdown tables, blockquotes, reference sections,
+ * fenced code, inline code, images/base64, optional markdown tables/blockquotes, reference sections,
  * and configured footer patterns.
  */
-export function extractCleanProse(raw: string, footerPatterns: string[] = []): string {
+export function extractCleanProse(
+  raw: string,
+  footerPatterns: string[] = [],
+  options: ExtractCleanProseOptions = {},
+): string {
   let text = stripFrontmatter(raw);
 
   // 1. Remove fenced code blocks
@@ -65,16 +80,26 @@ export function extractCleanProse(raw: string, footerPatterns: string[] = []): s
   text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
   text = text.replace(/data:[a-zA-Z0-9/+.-]+;base64,[A-Za-z0-9+/=]+/g, "");
 
-  // 5. Remove markdown blockquotes and tables line-by-line
+  // 5. Filter or unwrap markdown blockquotes and tables line-by-line
   const lines = text.split("\n");
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
     const trimmed = line.trim();
-    if (trimmed.startsWith(">")) continue;
-    // Detect markdown table rows (`| a | b |` or separator `| --- | --- |`)
-    if (/^\|.*\|$/.test(trimmed)) continue;
-    if (/^:?-{2,}:?(\s*\|\s*:?-{2,}:?)+$/.test(trimmed)) continue;
+    if (trimmed.startsWith(">")) {
+      if (options.preserveBlockquotes) {
+        kept.push(line.replace(/^\s*>\s?/, ""));
+      }
+      continue;
+    }
+    const isTableSep = /^\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)*\s*\|?$/.test(trimmed);
+    const isTableRow = /^\|.*\|$/.test(trimmed);
+    if (isTableRow || isTableSep) {
+      if (options.preserveTables) {
+        kept.push(line);
+      }
+      continue;
+    }
     kept.push(line);
   }
   text = kept.join("\n");
@@ -583,4 +608,104 @@ export function checkVerbatimOverlap(params: {
     flagged: bestWeight >= threshold,
     matchedSource: bestWeight >= threshold ? bestSource : undefined,
   };
+}
+
+const EN_THIRD_PERSON_ATTRIBUTION_PATTERNS: Array<{
+  label: string;
+  re: RegExp;
+  tier: "always" | "editorial_only";
+}> = [
+  { label: "the author", re: /\bthe author\b/i, tier: "always" },
+  {
+    label: "the post/article",
+    re: /\bthe (post|article|piece|essay|blog post)\b/i,
+    tier: "editorial_only",
+  },
+  {
+    label: "the claim/observation/premise",
+    re: /\bthe (stated |central |underlying )?(claim|observation|premise|argument|proposal|thesis|point) (is|was)\b/i,
+    tier: "always",
+  },
+  { label: "according to", re: /\baccording to the author\b/i, tier: "always" },
+  { label: "the human", re: /\bthe human\b/i, tier: "always" },
+];
+
+const ZH_THIRD_PERSON_ATTRIBUTION_PATTERNS: Array<{
+  label: string;
+  re: RegExp;
+  tier: "always" | "editorial_only" | "bimao";
+}> = [
+  {
+    label: "作者认为/指出",
+    re: /(?:作者|原作者)(?:认为|指出|提到|表示|强调|提出|分析|总结)/,
+    tier: "always",
+  },
+  {
+    label: "本文/文章指出",
+    re: /(?:本文|这篇文章|文章|该文)(?:认为|指出|提到|探讨|介绍|分析|总结|强调)/,
+    tier: "editorial_only",
+  },
+  {
+    label: "该观点/结论认为",
+    re: /(?:该观点|核心观点|上述观点|这一结论)(?:认为|指出|表明|是)/,
+    tier: "always",
+  },
+  {
+    label: "据作者称",
+    re: /(?:据作者|按照作者的说法|在作者看来)/,
+    tier: "always",
+  },
+  {
+    label: "笔者认为/指出",
+    re: /笔者(?:认为|指出|发现|总结)/,
+    tier: "bimao",
+  },
+];
+
+export interface FindThirdPersonAttributionOptions {
+  lang?: Lang;
+  /** Exempt "笔者" when the author's own corpus genuinely uses it. */
+  allowBimao?: boolean;
+  /** Author perspective from StyleProfile; institutional/third_person exempts Layer-2 editorial phrasing. */
+  perspective?: StylePerspective;
+  /** Valid corpus self-references (e.g. ["辩护人", "本公司", "本文"]). */
+  allowedSelfReferences?: string[];
+}
+
+export function findThirdPersonAttributions(
+  text: string,
+  options: FindThirdPersonAttributionOptions = {},
+): string[] {
+  const lang = options.lang ?? detectLang(text);
+  const perspective = options.perspective ?? "first_person";
+  const allowedRefs = options.allowedSelfReferences ?? [];
+  const allowBimao = Boolean(options.allowBimao) || allowedRefs.some((r) => r.includes("笔者"));
+  const found: string[] = [];
+
+  if (lang === "zh") {
+    const allowSelfDocRef =
+      perspective !== "first_person" ||
+      allowedRefs.some((r) => ["本文", "本报告", "本意见"].some((k) => r.includes(k)));
+    for (const { label, re, tier } of ZH_THIRD_PERSON_ATTRIBUTION_PATTERNS) {
+      if (tier === "bimao" && allowBimao) continue;
+      if (tier === "editorial_only" && allowSelfDocRef) continue;
+      const matches = text.match(new RegExp(re.source, "g"));
+      if (matches && matches.length > 0) {
+        found.push(`${label} ×${matches.length}`);
+      }
+    }
+    return found;
+  }
+
+  const allowEnEditorialRef =
+    perspective !== "first_person" ||
+    allowedRefs.some((r) => /\b(?:this report|this paper|this brief)\b/i.test(r));
+  for (const { label, re, tier } of EN_THIRD_PERSON_ATTRIBUTION_PATTERNS) {
+    if (tier === "editorial_only" && allowEnEditorialRef) continue;
+    const matches = text.match(new RegExp(re.source, "gi"));
+    if (matches && matches.length > 0) {
+      found.push(`${label} ×${matches.length}`);
+    }
+  }
+  return found;
 }

@@ -138,6 +138,10 @@ function createM3M5MockLlm() {
           argumentDepth: 4.0,
           antiSlopCleanliness: 5.0,
           channelFit: 4.5,
+          concreteSpecificity: 4.0,
+          openingHook: 3.5,
+          dimensionNotes: { channelFit: "fits the channel" },
+          topFixes: ["add a concrete benchmark"],
           notes: "Strong engineer voice and clean structure.",
         };
       }

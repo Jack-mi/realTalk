@@ -223,7 +223,13 @@ describe("CLI end-to-end (--json + stdin + temp SQLite)", () => {
     const docRes = await execInProcess(["doctor"], { dataDir, llm });
     expect(docRes.code).toBe(0);
     expect(docRes.json.ok).toBe(true);
-    expect(docRes.json.supportedChannels).toEqual(["x", "newsletter", "xiaohongshu", "wechat"]);
+    expect(docRes.json.supportedChannels).toEqual([
+      "x",
+      "newsletter",
+      "xiaohongshu",
+      "wechat",
+      "doc",
+    ]);
 
     // 2. style create + add + list + show + build
     const createRes = await execInProcess(["style", "create", "Demo Author", "--id", "demo"], {
@@ -243,9 +249,13 @@ describe("CLI end-to-end (--json + stdin + temp SQLite)", () => {
     expect(addRes.code).toBe(0);
     expect(addRes.json.added).toBe(topics.length);
 
-    const buildRes = await execInProcess(["style", "build", "demo"], { dataDir, llm });
+    const buildRes = await execInProcess(["style", "build", "demo", "--register", "auto"], {
+      dataDir,
+      llm,
+    });
     expect(buildRes.code).toBe(0);
     expect(buildRes.json.version).toBe(1);
+    expect(buildRes.json.register).toBe("editorial");
 
     const listRes = await execInProcess(["style", "list"], { dataDir, llm });
     expect(listRes.code).toBe(0);
@@ -419,7 +429,21 @@ describe("CLI end-to-end (--json + stdin + temp SQLite)", () => {
       uiStore.close();
     }
 
-    // 8. Error payload on missing style
+    // 8. Error payload on missing style & formal_doc --register / --channel doc verification
+    const buildFormalRes = await execInProcess(
+      ["style", "build", "demo", "--register", "formal_doc"],
+      { dataDir, llm },
+    );
+    expect(buildFormalRes.code).toBe(0);
+    expect(buildFormalRes.json.register).toBe("formal_doc");
+
+    const docWriteRes = await execInProcess(
+      ["write", "生成正式文书草稿", "-s", "demo", "-c", "doc", "--mode", "instant"],
+      { dataDir, llm },
+    );
+    expect(docWriteRes.code).toBe(0);
+    expect(docWriteRes.json.drafts[0].formatted.channel).toBe("doc");
+
     const missingErr = await execInProcess(["style", "show", "non-existent"], { dataDir, llm });
     expect(missingErr.code).toBe(1);
     expect(JSON.parse(missingErr.stderr).code).toBe("STYLE_NOT_FOUND");

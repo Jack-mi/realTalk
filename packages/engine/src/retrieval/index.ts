@@ -2,6 +2,7 @@ import {
   type Channel,
   type Lang,
   type LlmClient,
+  measureTextUnits,
   type RealTalkConfig,
   type RetrievalService,
   type RetrievedExemplar,
@@ -125,10 +126,11 @@ export class SqliteRetrievalService implements RetrievalService {
     channel?: Channel;
     limit?: number;
     maxTokenBudget?: number;
+    targetLength?: number;
   }): Promise<RetrievedExemplar[]> {
     this.store.requireStyle(params.styleId);
-    const limit = params.limit ?? 4;
-    const maxTokenBudget = params.maxTokenBudget ?? 2400;
+    const limit = params.limit ?? 5;
+    const maxTokenBudget = params.maxTokenBudget ?? 3600;
     const ftsQuery = buildFtsOrQuery(params.query, params.lang);
 
     // 1. Gather BM25 candidates (same channel first, then cross-channel)
@@ -287,6 +289,19 @@ export class SqliteRetrievalService implements RetrievalService {
         });
       }
     });
+
+    // Apply soft length-affinity boost when targetLength is specified
+    if (params.targetLength && params.targetLength > 0) {
+      for (const entry of candidatePool.values()) {
+        const m = measureTextUnits(entry.row.text);
+        const len = params.lang === "zh" ? m.zhEquivalentUnits : m.latinWords;
+        const ratio = Math.max(len, 1) / params.targetLength;
+        const logDist = Math.abs(Math.log(ratio));
+        // Gentle boost (up to +15%) for exemplars matching the target post's length regime
+        const affinity = 1 + 0.15 * Math.exp(-logDist * logDist);
+        entry.rrfScore *= affinity;
+      }
+    }
 
     const pool = [...candidatePool.values()].sort((a, b) => b.rrfScore - a.rrfScore);
     const picked: RetrievedExemplar[] = [];

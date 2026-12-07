@@ -37,6 +37,35 @@ export const BUILTIN_ANTISLOP_RULES: readonly AntiSlopRule[] = [
     fix: { type: "delete" },
   },
   {
+    id: "zh-slop-translationese",
+    tier: "global",
+    lang: "zh",
+    kind: "regex",
+    pattern:
+      "(?:毋庸置疑|不可小觑|显而易见的是|从某种意义上说|在这个快速变化的时代|让我们一起来看看|接下来我们将深入探讨)[，,：:]?",
+    maxPerDoc: 0,
+    severity: "block",
+    fix: {
+      type: "llm",
+      instruction: "删去 AI 翻译腔或空洞过渡语，改为作者自然的中文直陈表达",
+    },
+  },
+  {
+    id: "zh-struct-sequential-scaffolding",
+    tier: "structure",
+    lang: "zh",
+    channels: ["wechat", "newsletter"],
+    kind: "structure",
+    pattern: "首先[，,：:][\\s\\S]{10,400}?其次[，,：:][\\s\\S]{10,400}?(?:最后|再次)[，,：:]",
+    flags: "g",
+    maxPerDoc: 0,
+    severity: "warn",
+    fix: {
+      type: "llm",
+      instruction: "打破机械的“首先/其次/最后”公文八股，改为更自然的论点推进",
+    },
+  },
+  {
     id: "zh-slop-metaphors",
     tier: "global",
     lang: "zh",
@@ -168,6 +197,11 @@ export interface ScanAntiSlopOptions {
   alreadyMasked?: boolean;
 }
 
+export function normalizeCalibratedTerm(term: string, lang: Lang): string {
+  const trimmed = term.trim().replace(/[，,：:。.]+$/g, "");
+  return lang === "en" ? trimmed.toLowerCase() : trimmed;
+}
+
 function getEffectiveMaxPer1k(
   rule: AntiSlopRule,
   lang: Lang,
@@ -223,6 +257,12 @@ export function scanAntiSlop(options: ScanAntiSlopOptions): Finding[] {
     : maskProtectedZones(options.text).proseText;
   const rules = options.rules ?? BUILTIN_ANTISLOP_RULES;
   const whitelist = [...BUILTIN_WHITELIST_TERMS, ...(options.whitelistTerms ?? [])];
+  const exemptRuleIds = new Set(options.profile?.calibration?.exemptRuleIds ?? []);
+  const exemptTerms = new Set(
+    (options.profile?.calibration?.exemptTerms ?? []).map((t) =>
+      normalizeCalibratedTerm(t, options.lang),
+    ),
+  );
   const unitMetrics = measureTextUnits(maskedText);
   const scaleUnits =
     options.lang === "zh"
@@ -234,6 +274,7 @@ export function scanAntiSlop(options: ScanAntiSlopOptions): Finding[] {
   for (const rule of rules) {
     if (rule.lang !== "any" && rule.lang !== options.lang) continue;
     if (rule.channels && options.channel && !rule.channels.includes(options.channel)) continue;
+    if (exemptRuleIds.has(rule.id)) continue;
 
     // If author writes mostly halfwidth punctuation in zh, exempt zh-punct-cjk-width
     if (
@@ -253,6 +294,12 @@ export function scanAntiSlop(options: ScanAntiSlopOptions): Finding[] {
       const matchedText = m[0];
       const end = start + matchedText.length;
       if (isWhitelistedContext(maskedText, start, end, whitelist)) continue;
+      if (
+        rule.tier === "global" &&
+        exemptTerms.has(normalizeCalibratedTerm(matchedText, options.lang))
+      ) {
+        continue;
+      }
       matches.push({ text: matchedText, start, end });
     }
 

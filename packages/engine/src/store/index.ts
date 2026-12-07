@@ -1194,6 +1194,23 @@ export class RealTalkStore {
     return { id: row.id, items: JSON.parse(row.itemsJson) as EvalDatasetItem[] };
   }
 
+  getEvalDatasetById(
+    datasetId: string,
+    styleId?: string,
+  ): { id: string; styleId: string; items: EvalDatasetItem[] } | undefined {
+    const row = this.db
+      .select()
+      .from(schema.evalDatasets)
+      .where(
+        styleId
+          ? and(eq(schema.evalDatasets.id, datasetId), eq(schema.evalDatasets.styleId, styleId))
+          : eq(schema.evalDatasets.id, datasetId),
+      )
+      .get();
+    if (!row) return undefined;
+    return { id: row.id, styleId: row.styleId, items: JSON.parse(row.itemsJson) as EvalDatasetItem[] };
+  }
+
   saveEvalRun(report: EvalRunReport, details: unknown): EvalRunRow {
     const row: EvalRunRow = {
       id: report.runId,

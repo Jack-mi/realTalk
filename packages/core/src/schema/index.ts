@@ -3,8 +3,21 @@ import { z } from "zod";
 export type Lang = "zh" | "en";
 export const LangSchema = z.enum(["zh", "en"]);
 
-export type Channel = "x" | "newsletter" | "xiaohongshu" | "wechat";
-export const ChannelSchema = z.enum(["x", "newsletter", "xiaohongshu", "wechat"]);
+export type Channel = "x" | "newsletter" | "xiaohongshu" | "wechat" | "doc";
+export const ChannelSchema = z.enum(["x", "newsletter", "xiaohongshu", "wechat", "doc"]);
+
+export type StyleRegister = "editorial" | "formal_doc";
+export const StyleRegisterSchema = z.enum(["editorial", "formal_doc"]);
+
+export type StylePerspective = "first_person" | "institutional" | "third_person";
+export const StylePerspectiveSchema = z.enum(["first_person", "institutional", "third_person"]);
+
+export interface StyleCalibration {
+  exemptRuleIds: string[];
+  exemptTerms: string[];
+  allowedSelfReferences: string[];
+  detectedConventions?: string[];
+}
 
 export type AgentRole = "writer" | "fast" | "judge";
 export const AgentRoleSchema = z.enum(["writer", "fast", "judge"]);
@@ -36,6 +49,8 @@ export interface ModelBinding {
   model: string;
   family?: ModelFamily;
   temperature?: number;
+  maxTokens?: number;
+  reasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 }
 
 export const ModelBindingSchema = z.object({
@@ -43,6 +58,8 @@ export const ModelBindingSchema = z.object({
   model: z.string().min(1),
   family: ModelFamilySchema.optional(),
   temperature: z.number().min(0).max(2).optional(),
+  maxTokens: z.number().int().min(1).optional(),
+  reasoningEffort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]).optional(),
 });
 
 export interface RealTalkConfig {
@@ -65,6 +82,9 @@ export interface RealTalkConfig {
     passThreshold: number;
     lineupDistractors: number;
     lineupShuffles: number;
+    maxVerifyAttempts: number;
+    concurrency: number;
+    normalizeLineupText: boolean;
     verbatimThresholdZhUnits: number;
     verbatimThresholdEnWords: number;
   };
@@ -112,6 +132,9 @@ export const RealTalkConfigSchema = z.object({
       passThreshold: z.number().min(0).max(1).default(0.5),
       lineupDistractors: z.number().int().min(2).max(10).default(4),
       lineupShuffles: z.number().int().min(1).max(10).default(3),
+      maxVerifyAttempts: z.number().int().min(1).max(5).default(1),
+      concurrency: z.number().int().min(1).max(16).default(6),
+      normalizeLineupText: z.boolean().default(true),
       verbatimThresholdZhUnits: z.number().int().min(5).default(15),
       verbatimThresholdEnWords: z.number().int().min(3).default(8),
     })
@@ -120,6 +143,9 @@ export const RealTalkConfigSchema = z.object({
       passThreshold: 0.5,
       lineupDistractors: 4,
       lineupShuffles: 3,
+      maxVerifyAttempts: 1,
+      concurrency: 6,
+      normalizeLineupText: true,
       verbatimThresholdZhUnits: 15,
       verbatimThresholdEnWords: 8,
     }),
@@ -201,9 +227,31 @@ export const SentenceStatsSchema = StatValueSchema.extend({
   p90: z.number(),
 });
 
+export interface DocLengthStats {
+  mean: number;
+  p25: number;
+  p50: number;
+  p75: number;
+}
+
+export interface StructuralRates {
+  subheadingRate: number;
+  listRate: number;
+  codeBlockRate: number;
+}
+
+export interface StructuralFingerprint {
+  archetypes: string[];
+  antiPatterns: string[];
+  closingHabits: string[];
+}
+
 export interface ZhMeasurements {
   docCount: number;
   totalUnits: number;
+  docLengthUnits?: DocLengthStats;
+  paragraphsPerDoc?: DocLengthStats;
+  structuralRates?: StructuralRates;
   sentenceLenUnits: SentenceStats;
   paragraphLenSentences: StatValue & { oneSentenceParaRate: number };
   punctPer1kUnits: Record<string, StatValue>;
@@ -221,6 +269,9 @@ export interface ZhMeasurements {
 export interface EnMeasurements {
   docCount: number;
   totalWords: number;
+  docLengthWords?: DocLengthStats;
+  paragraphsPerDoc?: DocLengthStats;
+  structuralRates?: StructuralRates;
   sentenceLenWords: SentenceStats;
   paragraphLenSentences: StatValue & { oneSentenceParaRate: number };
   punctPer1kWords: Record<string, StatValue>;
@@ -261,6 +312,7 @@ export interface ChannelStyleOverride {
   channel: Channel;
   docCount: number;
   sentenceLenMean?: number;
+  docLengthStats?: DocLengthStats;
   hooks: string[];
   closers: string[];
   toneNotes: string;
@@ -301,6 +353,10 @@ export interface StyleProfile {
     argumentMoves: string[];
   };
   styleGuideMarkdown: string;
+  register?: StyleRegister;
+  perspective?: StylePerspective;
+  calibration?: StyleCalibration;
+  structuralFingerprint?: StructuralFingerprint;
   channelOverrides?: Partial<Record<Channel, ChannelStyleOverride>>;
   learnedRules?: LearnedStyleRule[];
   zeroUsageAvoid?: string[];
@@ -453,6 +509,7 @@ export interface RetrievalService {
     channel?: Channel;
     limit?: number;
     maxTokenBudget?: number;
+    targetLength?: number;
   }): Promise<RetrievedExemplar[]>;
 }
 
@@ -492,6 +549,9 @@ export interface MasterBrief {
   keyEvidence: string[];
   stance: string;
   constraints: string[];
+  concreteFacts?: string[];
+  primaryQuotes?: string[];
+  artifacts?: string[];
 }
 
 export const MasterBriefSchema = z.object({
@@ -500,6 +560,9 @@ export const MasterBriefSchema = z.object({
   keyEvidence: z.array(z.string()).default([]),
   stance: z.string().min(1),
   constraints: z.array(z.string()).default([]),
+  concreteFacts: z.array(z.string()).default([]),
+  primaryQuotes: z.array(z.string()).default([]),
+  artifacts: z.array(z.string()).default([]),
 });
 
 export interface AngleOption {
@@ -528,6 +591,8 @@ export interface AgentWriterInput {
   selectedAngle?: AngleOption;
   retryFeedback?: string[];
   variantIndex?: number;
+  targetLength?: number;
+  targetLengthRange?: { min: number; target: number; max: number };
 }
 
 export interface AgentCriticOutput {
@@ -639,8 +704,20 @@ export interface RubricScores {
   argumentDepth: number;
   antiSlopCleanliness: number;
   channelFit: number;
+  concreteSpecificity: number;
+  openingHook: number;
   overall: number;
+  overall6: number;
+  dimensionNotes: Record<string, string>;
+  topFixes: string[];
   notes: string;
+}
+
+export interface LineupTell {
+  dimension: string;
+  quote: string;
+  why: string;
+  severity: "fatal" | "major" | "minor";
 }
 
 export interface QualityReport {
@@ -649,6 +726,10 @@ export interface QualityReport {
     nDistractors: number;
     shuffles: number;
     caughtReasons: string[];
+    tells?: LineupTell[];
+    indistinguishableIf?: string;
+    draftLength?: number;
+    distractorLengths?: number[];
   };
   secondaryLineup?: {
     foolScore: number;
