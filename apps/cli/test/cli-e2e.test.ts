@@ -265,6 +265,22 @@ describe("CLI end-to-end (--json + stdin + temp SQLite)", () => {
     expect(showRes.code).toBe(0);
     expect(showRes.json.corpusDocs).toBeGreaterThanOrEqual(3);
 
+    // Verify `rt style add --dry-run` and `rt style clean --dry-run`
+    const dryAddRes = await execInProcess(
+      ["style", "add", "demo", "--file", corpusDir, "-c", "wechat", "--dry-run"],
+      { dataDir, llm },
+    );
+    expect(dryAddRes.code).toBe(0);
+    expect(dryAddRes.json.skippedDuplicates).toBeGreaterThanOrEqual(1);
+
+    const styleCleanRes = await execInProcess(
+      ["style", "clean", "demo", "--clean-mode", "standard", "--dry-run"],
+      { dataDir, llm },
+    );
+    expect(styleCleanRes.code).toBe(0);
+    expect(styleCleanRes.json.dryRun).toBe(true);
+    expect(styleCleanRes.json.scannedDocs).toBe(topics.length);
+
     // 3. examples
     const exRes = await execInProcess(["examples", "demo", "-q", "延迟", "-l", "zh"], {
       dataDir,

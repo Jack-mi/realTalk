@@ -6,14 +6,19 @@ import { basename, extname, join } from "node:path";
 import { Readability } from "@mozilla/readability";
 import {
   type Channel,
+  type CleaningRemovalStats,
+  cleanSingleDocument,
+  type CorpusCleanMode,
+  type CorpusCleaningConfig,
   computeSimHash64,
   detectLang,
   evaluateProseGate,
-  extractCleanProse,
   hammingDistance64,
   type IngestReport,
   isHeldOutCluster,
+  isSuspiciousTailOrQuoteParagraph,
   type Lang,
+  type LlmClient,
   measureTextUnits,
   ngramJaccard,
   type ProseRejectReason,
@@ -21,12 +26,14 @@ import {
   type SampleSource,
   segmentSentences,
   sha256,
+  stripCrossDocumentBoilerplate,
   tokenizeForFts,
 } from "@realtalk/core";
 import { parseHTML } from "linkedom";
 import mammoth from "mammoth";
 import Parser from "rss-parser";
 import { extractText as extractPdfText } from "unpdf";
+import { z } from "zod";
 import type { RealTalkStore } from "../store/index.js";
 
 const MAX_FETCH_BYTES = 5 * 1024 * 1024;
@@ -421,7 +428,125 @@ export interface IngestCandidate {
 
 export interface IngestOptions {
   footerPatterns?: string[];
+  cleaning?: CorpusCleaningConfig;
+  llmClean?: boolean;
+  llm?: LlmClient;
+  dryRun?: boolean;
   fetchImpl?: typeof fetch;
+}
+
+const LlmCleanDecisionSchema = z.object({
+  decisions: z
+    .array(
+      z.object({
+        index: z.number().int(),
+        action: z.enum(["keep", "strip_ad", "strip_guest_quote", "strip_news_digest"]),
+      }),
+    )
+    .default([]),
+});
+
+async function runLlmSemanticScrub(params: {
+  llm: LlmClient;
+  text: string;
+  lang: Lang;
+  authorName?: string;
+}): Promise<{
+  text: string;
+  promoRemoved: number;
+  guestRemoved: number;
+  newsRemoved: number;
+}> {
+  const paras = params.text
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paras.length < 2) {
+    return { text: params.text, promoRemoved: 0, guestRemoved: 0, newsRemoved: 0 };
+  }
+
+  const tailStart = Math.max(0, paras.length - 3);
+  const flaggedIndices: number[] = [];
+  for (let i = 0; i < paras.length; i++) {
+    if (isSuspiciousTailOrQuoteParagraph(paras[i]!, i >= tailStart)) {
+      flaggedIndices.push(i);
+    }
+  }
+  if (flaggedIndices.length === 0) {
+    return { text: params.text, promoRemoved: 0, guestRemoved: 0, newsRemoved: 0 };
+  }
+
+  const shortlisted = flaggedIndices.slice(0, 5);
+  const candidatesText = shortlisted
+    .map((idx) => `[Paragraph ${idx}]\n${paras[idx]!.slice(0, 600)}`)
+    .join("\n\n");
+
+  const res = await params.llm.generateObject({
+    role: "fast",
+    system:
+      params.lang === "zh"
+        ? `你是语料清洗审核员（corpus noise classifier）。针对作者「${params.authorName ?? "目标作者"}」的待清洗段落，判断每个段落是否属于应剔除噪声：strip_ad（广告软文/课程推广/付费订阅/扫码引流尾注）、strip_guest_quote（大段别人或嘉宾原话、转载引述）、strip_news_digest（纯新闻资讯汇编无个人评论），否则返回 keep。绝不修改正文文字，只做分类决策。返回 JSON：{ decisions: [{ index, action }] }。`
+        : `You are a corpus noise classifier for author "${params.authorName ?? "target author"}". Classify each shortlisted paragraph as "keep", "strip_ad" (promos, courses, paid subscription CTAs, sponsor blurbs), "strip_guest_quote" (long verbatim third-party/guest speech), or "strip_news_digest" (pure un-commented news link roundup). Return JSON: { decisions: [{ index, action }] }.`,
+    prompt: candidatesText,
+    schema: LlmCleanDecisionSchema,
+    temperature: 0.1,
+  });
+
+  const dropMap = new Map<number, "strip_ad" | "strip_guest_quote" | "strip_news_digest">();
+  for (const d of res.data.decisions) {
+    if (d.action !== "keep" && shortlisted.includes(d.index)) {
+      dropMap.set(d.index, d.action);
+    }
+  }
+  if (dropMap.size === 0 || dropMap.size >= paras.length) {
+    return { text: params.text, promoRemoved: 0, guestRemoved: 0, newsRemoved: 0 };
+  }
+
+  let promoRemoved = 0;
+  let guestRemoved = 0;
+  let newsRemoved = 0;
+  const kept: string[] = [];
+  for (let i = 0; i < paras.length; i++) {
+    const act = dropMap.get(i);
+    if (!act) {
+      kept.push(paras[i]!);
+    } else if (act === "strip_ad") {
+      promoRemoved += 1;
+    } else if (act === "strip_guest_quote") {
+      guestRemoved += 1;
+    } else {
+      newsRemoved += 1;
+    }
+  }
+
+  return {
+    text: kept.join("\n\n").trim(),
+    promoRemoved,
+    guestRemoved,
+    newsRemoved,
+  };
+}
+
+function emptyCleaningStats(): CleaningRemovalStats {
+  return {
+    platformChromeLines: 0,
+    promoTailBlocks: 0,
+    crossDocBoilerplateBlocks: 0,
+    guestQuoteBlocks: 0,
+    newsRoundupBlocks: 0,
+    charsBefore: 0,
+    charsAfter: 0,
+  };
+}
+
+function mergeCleaningStats(target: CleaningRemovalStats, delta: CleaningRemovalStats): void {
+  target.platformChromeLines += delta.platformChromeLines;
+  target.promoTailBlocks += delta.promoTailBlocks;
+  target.crossDocBoilerplateBlocks += delta.crossDocBoilerplateBlocks;
+  target.guestQuoteBlocks += delta.guestQuoteBlocks;
+  target.newsRoundupBlocks += delta.newsRoundupBlocks;
+  target.charsBefore += delta.charsBefore;
+  target.charsAfter += delta.charsAfter;
 }
 
 export async function ingestSamples(
@@ -430,8 +555,12 @@ export async function ingestSamples(
   sources: SampleSource[],
   options: IngestOptions = {},
 ): Promise<IngestReport> {
-  store.requireStyle(styleId);
+  const style = store.requireStyle(styleId);
   const fetchImpl = options.fetchImpl ?? fetch;
+  const cleanMode: CorpusCleanMode = options.cleaning?.mode ?? "standard";
+  const stripCrossDoc =
+    cleanMode !== "off" && (options.cleaning?.stripCrossDocBoilerplate ?? true);
+  const cleaningSummary = emptyCleaningStats();
 
   const report: IngestReport = {
     styleId,
@@ -440,6 +569,7 @@ export async function ingestSamples(
     skippedDuplicates: 0,
     skippedUnreadable: 0,
     skippedReasons: {},
+    cleaningSummary,
   };
 
   const candidates: IngestCandidate[] = [];
@@ -615,19 +745,140 @@ export async function ingestSamples(
     }
   }
 
-  const existingDocs = store.listDocuments(styleId).map((d) => ({
+  const existingRows = store.listDocuments(styleId);
+  const existingDocs = existingRows.map((d) => ({
     clusterId: d.clusterId,
     cleanText: d.cleanText,
     lang: d.lang as Lang,
     simhash: computeSimHash64(d.cleanText, d.lang as Lang),
   }));
 
-  for (const cand of candidates) {
-    const preserveFormal = cand.channel === "doc";
-    const cleanText = extractCleanProse(cand.rawText, options.footerPatterns, {
-      preserveBlockquotes: preserveFormal,
-      preserveTables: preserveFormal,
+  interface PreparedCandidate {
+    tempId: string;
+    cand: IngestCandidate;
+    cleanText: string;
+    lang: Lang;
+    stats: CleaningRemovalStats;
+  }
+
+  const prepared: PreparedCandidate[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i]!;
+    const cleaned = cleanSingleDocument(cand.rawText, {
+      channel: cand.channel,
+      footerPatterns: options.footerPatterns,
+      cleaning: options.cleaning,
+      authorName: style.name,
     });
+    mergeCleaningStats(cleaningSummary, cleaned.stats);
+
+    if (cleaned.rejectedReason) {
+      report.skippedReasons[cleaned.rejectedReason] =
+        (report.skippedReasons[cleaned.rejectedReason] ?? 0) + 1;
+      continue;
+    }
+
+    const preVerdict = evaluateProseGate(cleaned.cleanText, { channel: cand.channel });
+    if (!preVerdict.accepted) {
+      const reason: ProseRejectReason = preVerdict.reason ?? "not-prose";
+      report.skippedReasons[reason] = (report.skippedReasons[reason] ?? 0) + 1;
+      continue;
+    }
+
+    prepared.push({
+      tempId: `__new_${i}`,
+      cand,
+      cleanText: cleaned.cleanText,
+      lang: cleaned.lang,
+      stats: cleaned.stats,
+    });
+  }
+
+  // Layer 2: cross-document head/tail boilerplate removal across new + existing corpus docs
+  if (stripCrossDoc && prepared.length + existingRows.length >= 5) {
+    const combinedItems = [
+      ...existingRows.map((d) => ({
+        id: d.id,
+        cleanText: d.cleanText,
+        lang: d.lang as Lang,
+        channel: (d.channel as Channel | null) ?? undefined,
+      })),
+      ...prepared.map((p) => ({
+        id: p.tempId,
+        cleanText: p.cleanText,
+        lang: p.lang,
+        channel: p.cand.channel,
+      })),
+    ];
+    const crossRes = stripCrossDocumentBoilerplate(combinedItems);
+    cleaningSummary.crossDocBoilerplateBlocks += crossRes.totalRemovedBlocks;
+
+    for (const p of prepared) {
+      const nextText = crossRes.cleanedById.get(p.tempId);
+      if (nextText) {
+        const diff = p.cleanText.length - nextText.length;
+        p.cleanText = nextText;
+        p.stats.crossDocBoilerplateBlocks += crossRes.removedCountById.get(p.tempId) ?? 0;
+        p.stats.charsAfter = nextText.length;
+        cleaningSummary.charsAfter = Math.max(0, cleaningSummary.charsAfter - Math.max(0, diff));
+      }
+    }
+
+    if (!options.dryRun) {
+      for (const existing of existingRows) {
+        const nextText = crossRes.cleanedById.get(existing.id);
+        if (!nextText || nextText === existing.cleanText) continue;
+        const lang = existing.lang as Lang;
+        const newChunks = chunkCleanProse(nextText, lang).map((ch, idx) => ({
+          id: `chk_${existing.id.slice(4)}_${idx}`,
+          channel: (existing.channel as Channel | null) ?? null,
+          lang: ch.lang,
+          isHeldOut: existing.isHeldOut,
+          chunkIndex: idx,
+          text: ch.text,
+          segTokens: ch.segTokens,
+        }));
+        store.updateDocumentCleanTextAndChunks({
+          documentId: existing.id,
+          styleId,
+          cleanText: nextText,
+          contentHash: sha256(nextText),
+          unitCount: measureTextUnits(nextText).zhEquivalentUnits,
+          chunks: newChunks,
+        });
+      }
+    }
+  }
+
+  for (const p of prepared) {
+    const { cand } = p;
+    let cleanText = p.cleanText;
+
+    // Layer 4: Optional selective LLM semantic scrub on shortlisted suspicious blocks
+    if (options.llmClean && options.llm && cand.channel !== "doc") {
+      const llmRes = await runLlmSemanticScrub({
+        llm: options.llm,
+        text: cleanText,
+        lang: p.lang,
+        authorName: style.name,
+      });
+      if (llmRes.text !== cleanText) {
+        const deltaLen = cleanText.length - llmRes.text.length;
+        cleanText = llmRes.text;
+        p.stats.promoTailBlocks += llmRes.promoRemoved;
+        p.stats.guestQuoteBlocks += llmRes.guestRemoved;
+        p.stats.newsRoundupBlocks += llmRes.newsRemoved;
+        p.stats.charsAfter = cleanText.length;
+        cleaningSummary.promoTailBlocks += llmRes.promoRemoved;
+        cleaningSummary.guestQuoteBlocks += llmRes.guestRemoved;
+        cleaningSummary.newsRoundupBlocks += llmRes.newsRemoved;
+        cleaningSummary.charsAfter = Math.max(
+          0,
+          cleaningSummary.charsAfter - Math.max(0, deltaLen),
+        );
+      }
+    }
+
     const verdict = evaluateProseGate(cleanText, { channel: cand.channel });
     if (!verdict.accepted) {
       const reason: ProseRejectReason = verdict.reason ?? "not-prose";
@@ -659,36 +910,40 @@ export async function ingestSamples(
     const clusterId = matchedClusterId ?? `cl_${sha256(`${styleId}:${contentHash}`).slice(0, 12)}`;
     const heldOut = isHeldOutCluster(clusterId);
     const unitCount = measureTextUnits(cleanText).zhEquivalentUnits;
-    const docId = `doc_${randomUUID().slice(0, 12)}`;
 
-    const docChunks = chunkCleanProse(cleanText, lang).map((ch, idx) => ({
-      id: `chk_${docId.slice(4)}_${idx}`,
-      channel: cand.channel ?? null,
-      lang: ch.lang,
-      isHeldOut: heldOut ? 1 : 0,
-      chunkIndex: idx,
-      text: ch.text,
-      segTokens: ch.segTokens,
-    }));
-
-    store.insertDocumentWithChunks({
-      doc: {
-        id: docId,
-        styleId,
-        sourceType: cand.sourceType,
-        sourceRef: cand.sourceRef,
-        sourceLabel: cand.sourceLabel,
-        title: cand.title ?? null,
-        contentHash,
-        clusterId,
-        lang,
+    if (!options.dryRun) {
+      const docId = `doc_${randomUUID().slice(0, 12)}`;
+      const docChunks = chunkCleanProse(cleanText, lang).map((ch, idx) => ({
+        id: `chk_${docId.slice(4)}_${idx}`,
         channel: cand.channel ?? null,
+        lang: ch.lang,
         isHeldOut: heldOut ? 1 : 0,
-        cleanText,
-        unitCount,
-      },
-      chunks: docChunks,
-    });
+        chunkIndex: idx,
+        text: ch.text,
+        segTokens: ch.segTokens,
+      }));
+
+      store.insertDocumentWithChunks({
+        doc: {
+          id: docId,
+          styleId,
+          sourceType: cand.sourceType,
+          sourceRef: cand.sourceRef,
+          sourceLabel: cand.sourceLabel,
+          title: cand.title ?? null,
+          contentHash,
+          clusterId,
+          lang,
+          channel: cand.channel ?? null,
+          isHeldOut: heldOut ? 1 : 0,
+          rawText: cand.rawText,
+          cleanText,
+          unitCount,
+          cleaningMetaJson: JSON.stringify(p.stats),
+        },
+        chunks: docChunks,
+      });
+    }
 
     existingDocs.push({ clusterId, cleanText, lang, simhash });
     report.added += 1;
@@ -708,4 +963,198 @@ export async function ingestSamples(
   }
 
   return report;
+}
+
+export interface RecleanStyleResult {
+  styleId: string;
+  dryRun: boolean;
+  mode: CorpusCleanMode;
+  scannedDocs: number;
+  updatedDocs: number;
+  removedDocs: number;
+  summary: CleaningRemovalStats;
+  items: Array<{
+    documentId: string;
+    sourceLabel: string;
+    action: "unchanged" | "updated" | "removed";
+    reason?: ProseRejectReason;
+    charsBefore: number;
+    charsAfter: number;
+  }>;
+}
+
+export async function recleanStyleCorpus(params: {
+  store: RealTalkStore;
+  styleId: string;
+  footerPatterns?: string[];
+  cleaning?: CorpusCleaningConfig;
+  mode?: CorpusCleanMode;
+  llmClean?: boolean;
+  llm?: LlmClient;
+  dryRun?: boolean;
+}): Promise<RecleanStyleResult> {
+  const style = params.store.requireStyle(params.styleId);
+  const dryRun = Boolean(params.dryRun);
+  const effectiveCleaning: CorpusCleaningConfig = {
+    ...params.cleaning,
+    ...(params.mode ? { mode: params.mode } : {}),
+  };
+  const mode: CorpusCleanMode = effectiveCleaning.mode ?? "standard";
+  const stripCrossDoc =
+    mode !== "off" && (effectiveCleaning.stripCrossDocBoilerplate ?? true);
+
+  const docs = params.store.listDocuments(params.styleId);
+  const summary = emptyCleaningStats();
+  const perDocState = new Map<
+    string,
+    {
+      doc: (typeof docs)[number];
+      cleanText: string;
+      lang: Lang;
+      rejectedReason?: ProseRejectReason;
+      stats: CleaningRemovalStats;
+    }
+  >();
+
+  for (const doc of docs) {
+    const sourceText = doc.rawText ?? doc.cleanText;
+    const channel = (doc.channel as Channel | null) ?? undefined;
+    const cleaned = cleanSingleDocument(sourceText, {
+      channel,
+      footerPatterns: params.footerPatterns,
+      cleaning: effectiveCleaning,
+      authorName: style.name,
+    });
+    mergeCleaningStats(summary, cleaned.stats);
+    perDocState.set(doc.id, {
+      doc,
+      cleanText: cleaned.cleanText,
+      lang: cleaned.lang,
+      rejectedReason: cleaned.rejectedReason,
+      stats: cleaned.stats,
+    });
+  }
+
+  if (stripCrossDoc) {
+    const activeItems = [...perDocState.values()]
+      .filter((s) => !s.rejectedReason && s.cleanText.length > 0)
+      .map((s) => ({
+        id: s.doc.id,
+        cleanText: s.cleanText,
+        lang: s.lang,
+        channel: (s.doc.channel as Channel | null) ?? undefined,
+      }));
+    const crossRes = stripCrossDocumentBoilerplate(activeItems);
+    summary.crossDocBoilerplateBlocks += crossRes.totalRemovedBlocks;
+    for (const [docId, nextText] of crossRes.cleanedById.entries()) {
+      const state = perDocState.get(docId);
+      if (!state) continue;
+      const diff = state.cleanText.length - nextText.length;
+      state.cleanText = nextText;
+      state.stats.crossDocBoilerplateBlocks += crossRes.removedCountById.get(docId) ?? 0;
+      state.stats.charsAfter = nextText.length;
+      summary.charsAfter = Math.max(0, summary.charsAfter - Math.max(0, diff));
+    }
+  }
+
+  let updatedDocs = 0;
+  let removedDocs = 0;
+  const items: RecleanStyleResult["items"] = [];
+
+  for (const state of perDocState.values()) {
+    const channel = (state.doc.channel as Channel | null) ?? undefined;
+    if (!state.rejectedReason && params.llmClean && params.llm && channel !== "doc") {
+      const llmRes = await runLlmSemanticScrub({
+        llm: params.llm,
+        text: state.cleanText,
+        lang: state.lang,
+        authorName: style.name,
+      });
+      if (llmRes.text !== state.cleanText) {
+        const diff = state.cleanText.length - llmRes.text.length;
+        state.cleanText = llmRes.text;
+        state.stats.promoTailBlocks += llmRes.promoRemoved;
+        state.stats.guestQuoteBlocks += llmRes.guestRemoved;
+        state.stats.newsRoundupBlocks += llmRes.newsRemoved;
+        state.stats.charsAfter = llmRes.text.length;
+        summary.promoTailBlocks += llmRes.promoRemoved;
+        summary.guestQuoteBlocks += llmRes.guestRemoved;
+        summary.newsRoundupBlocks += llmRes.newsRemoved;
+        summary.charsAfter = Math.max(0, summary.charsAfter - Math.max(0, diff));
+      }
+    }
+
+    if (!state.rejectedReason) {
+      const verdict = evaluateProseGate(state.cleanText, { channel });
+      if (!verdict.accepted) {
+        state.rejectedReason = verdict.reason ?? "not-prose";
+      }
+    }
+
+    if (state.rejectedReason) {
+      removedDocs += 1;
+      items.push({
+        documentId: state.doc.id,
+        sourceLabel: state.doc.sourceLabel,
+        action: "removed",
+        reason: state.rejectedReason,
+        charsBefore: state.doc.cleanText.length,
+        charsAfter: 0,
+      });
+      if (!dryRun) {
+        params.store.deleteDocumentAndFts(state.doc.id);
+      }
+      continue;
+    }
+
+    if (state.cleanText !== state.doc.cleanText) {
+      updatedDocs += 1;
+      items.push({
+        documentId: state.doc.id,
+        sourceLabel: state.doc.sourceLabel,
+        action: "updated",
+        charsBefore: state.doc.cleanText.length,
+        charsAfter: state.cleanText.length,
+      });
+      if (!dryRun) {
+        const newChunks = chunkCleanProse(state.cleanText, state.lang).map((ch, idx) => ({
+          id: `chk_${state.doc.id.slice(4)}_${idx}`,
+          channel: (state.doc.channel as Channel | null) ?? null,
+          lang: ch.lang,
+          isHeldOut: state.doc.isHeldOut,
+          chunkIndex: idx,
+          text: ch.text,
+          segTokens: ch.segTokens,
+        }));
+        params.store.updateDocumentCleanTextAndChunks({
+          documentId: state.doc.id,
+          styleId: params.styleId,
+          cleanText: state.cleanText,
+          contentHash: sha256(state.cleanText),
+          unitCount: measureTextUnits(state.cleanText).zhEquivalentUnits,
+          cleaningMetaJson: JSON.stringify(state.stats),
+          chunks: newChunks,
+        });
+      }
+    } else {
+      items.push({
+        documentId: state.doc.id,
+        sourceLabel: state.doc.sourceLabel,
+        action: "unchanged",
+        charsBefore: state.doc.cleanText.length,
+        charsAfter: state.cleanText.length,
+      });
+    }
+  }
+
+  return {
+    styleId: params.styleId,
+    dryRun,
+    mode,
+    scannedDocs: docs.length,
+    updatedDocs,
+    removedDocs,
+    summary,
+    items,
+  };
 }

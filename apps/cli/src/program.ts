@@ -14,6 +14,7 @@ import {
   type LlmClient,
   loadConfig,
   PersonalizeRequestSchema,
+  type CorpusCleanMode,
   type RealTalkConfig,
   RealTalkError,
   RefineRequestSchema,
@@ -30,6 +31,7 @@ import {
   mineAntiSlopRules,
   RealTalkEngine,
   RealTalkStore,
+  recleanStyleCorpus,
   recordObservation,
   SqliteRetrievalService,
   setLearnedRuleStatus,
@@ -298,6 +300,9 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .option("--site <siteUrl>", "Incremental site/sitemap crawler URL (SSRF-guarded)")
     .option("--limit <n>", "Max RSS/site items to ingest", (v) => Number.parseInt(v, 10))
     .option("-c, --channel <channel>", "Channel tag (x, newsletter, xiaohongshu, wechat, doc)")
+    .option("--clean-mode <mode>", "Cleaning mode (standard, strict, off)")
+    .option("--llm-clean", "Use fast LLM classifier on shortlisted promo/quote/news paragraphs", false)
+    .option("--dry-run", "Preview ingestion & cleaning stats without writing to SQLite", false)
     .action(
       async (
         styleId: string,
@@ -308,10 +313,16 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           site?: string;
           limit?: number;
           channel?: string;
+          cleanMode?: string;
+          llmClean?: boolean;
+          dryRun?: boolean;
         },
       ) => {
-        await withEngine("style:add", async ({ config, store, json }) => {
+        await withEngine("style:add", async ({ config, store, llm, json }) => {
           const channel = opts.channel ? ChannelSchema.parse(opts.channel) : undefined;
+          const cleanMode: CorpusCleanMode | undefined = opts.cleanMode
+            ? z.enum(["standard", "strict", "off"]).parse(opts.cleanMode)
+            : config.corpus?.cleaning?.mode;
           const sources: SampleSource[] = [];
           for (const p of opts.file ?? []) sources.push({ kind: "file", path: p, channel });
           for (const u of opts.url ?? []) sources.push({ kind: "url", url: u, channel });
@@ -329,11 +340,57 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           }
           const report = await ingestSamples(store, styleId, sources, {
             footerPatterns: config.corpus?.footerPatterns,
+            cleaning: {
+              ...config.corpus?.cleaning,
+              ...(cleanMode ? { mode: cleanMode } : {}),
+            },
+            llmClean: Boolean(opts.llmClean),
+            llm: opts.llmClean ? llm : undefined,
+            dryRun: Boolean(opts.dryRun),
           });
+          const s = report.cleaningSummary;
+          const cleanNote = s
+            ? ` | stripped chrome=${s.platformChromeLines}, promo=${s.promoTailBlocks}, crossDoc=${s.crossDocBoilerplateBlocks}, guest=${s.guestQuoteBlocks}, news=${s.newsRoundupBlocks}`
+            : "";
           outputResult(
             json,
             report,
-            `Ingested into "${report.styleId}": added=${report.added}, heldOut=${report.heldOutCount}, duplicates=${report.skippedDuplicates}, unreadable=${report.skippedUnreadable}`,
+            `${opts.dryRun ? "[DRY-RUN] " : ""}Ingested into "${report.styleId}": added=${report.added}, heldOut=${report.heldOutCount}, duplicates=${report.skippedDuplicates}, unreadable=${report.skippedUnreadable}${cleanNote}`,
+          );
+        });
+      },
+    );
+
+  styleCmd
+    .command("clean <styleId>")
+    .description("Re-run Corpus Cleaning 2.0 on stored documents (use --dry-run to audit first)")
+    .option("--clean-mode <mode>", "Cleaning mode (standard, strict, off)")
+    .option("--llm-clean", "Use fast LLM classifier on shortlisted promo/quote/news paragraphs", false)
+    .option("--dry-run", "Preview removals without modifying SQLite", false)
+    .action(
+      async (
+        styleId: string,
+        opts: { cleanMode?: string; llmClean?: boolean; dryRun?: boolean },
+      ) => {
+        await withEngine("style:clean", async ({ config, store, llm, json }) => {
+          const mode: CorpusCleanMode | undefined = opts.cleanMode
+            ? z.enum(["standard", "strict", "off"]).parse(opts.cleanMode)
+            : config.corpus?.cleaning?.mode;
+          const res = await recleanStyleCorpus({
+            store,
+            styleId,
+            footerPatterns: config.corpus?.footerPatterns,
+            cleaning: config.corpus?.cleaning,
+            mode,
+            llmClean: Boolean(opts.llmClean),
+            llm: opts.llmClean ? llm : undefined,
+            dryRun: Boolean(opts.dryRun),
+          });
+          const s = res.summary;
+          outputResult(
+            json,
+            res,
+            `${res.dryRun ? "[DRY-RUN] " : ""}Cleaned "${res.styleId}" (mode=${res.mode}): scanned=${res.scannedDocs}, updated=${res.updatedDocs}, removed=${res.removedDocs} | chrome=${s.platformChromeLines}, promo=${s.promoTailBlocks}, crossDoc=${s.crossDocBoilerplateBlocks}, guest=${s.guestQuoteBlocks}, news=${s.newsRoundupBlocks}`,
           );
         });
       },

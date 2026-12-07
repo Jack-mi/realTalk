@@ -52,8 +52,10 @@ export const documents = sqliteTable("documents", {
   lang: text("lang").notNull(),
   channel: text("channel"),
   isHeldOut: integer("is_held_out").notNull().default(0),
+  rawText: text("raw_text"),
   cleanText: text("clean_text").notNull(),
   unitCount: integer("unit_count").notNull(),
+  cleaningMetaJson: text("cleaning_meta_json"),
   createdAt: integer("created_at").notNull(),
 });
 

@@ -182,8 +182,10 @@ export class RealTalkStore {
         lang TEXT NOT NULL,
         channel TEXT,
         is_held_out INTEGER NOT NULL DEFAULT 0,
+        raw_text TEXT,
         clean_text TEXT NOT NULL,
         unit_count INTEGER NOT NULL,
+        cleaning_meta_json TEXT,
         created_at INTEGER NOT NULL
       );
 
@@ -318,6 +320,8 @@ export class RealTalkStore {
     `);
 
     this.ensureColumn("styles", "workspace_id", "TEXT NOT NULL DEFAULT 'default'");
+    this.ensureColumn("documents", "raw_text", "TEXT");
+    this.ensureColumn("documents", "cleaning_meta_json", "TEXT");
     this.ensureColumn("sessions", "angles_json", "TEXT");
     this.ensureColumn("sessions", "selected_angle_id", "TEXT");
     this.ensureColumn("sessions", "refinement_history_json", "TEXT");
@@ -728,7 +732,10 @@ export class RealTalkStore {
   }
 
   insertDocumentWithChunks(params: {
-    doc: Omit<DocumentRow, "createdAt">;
+    doc: Omit<DocumentRow, "createdAt" | "rawText" | "cleaningMetaJson"> & {
+      rawText?: string | null;
+      cleaningMetaJson?: string | null;
+    };
     chunks: Array<{
       id: string;
       channel: Channel | null;
@@ -743,7 +750,12 @@ export class RealTalkStore {
     const tx = this.sqlite.transaction(() => {
       this.db
         .insert(schema.documents)
-        .values({ ...params.doc, createdAt: now })
+        .values({
+          ...params.doc,
+          rawText: params.doc.rawText ?? null,
+          cleaningMetaJson: params.doc.cleaningMetaJson ?? null,
+          createdAt: now,
+        })
         .run();
 
       const insertFts = this.sqlite.prepare(
@@ -768,6 +780,76 @@ export class RealTalkStore {
 
         insertFts.run(ch.segTokens, ch.id, params.doc.styleId);
       }
+    });
+    tx();
+  }
+
+  updateDocumentCleanTextAndChunks(params: {
+    documentId: string;
+    styleId: string;
+    cleanText: string;
+    contentHash: string;
+    unitCount: number;
+    cleaningMetaJson?: string | null;
+    chunks: Array<{
+      id: string;
+      channel: Channel | null;
+      lang: Lang;
+      isHeldOut: number;
+      chunkIndex: number;
+      text: string;
+      segTokens: string;
+    }>;
+  }): void {
+    const tx = this.sqlite.transaction(() => {
+      this.sqlite
+        .prepare("DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id = ?)")
+        .run(params.documentId);
+      this.db.delete(schema.chunks).where(eq(schema.chunks.documentId, params.documentId)).run();
+
+      this.db
+        .update(schema.documents)
+        .set({
+          cleanText: params.cleanText,
+          contentHash: params.contentHash,
+          unitCount: params.unitCount,
+          ...(params.cleaningMetaJson !== undefined
+            ? { cleaningMetaJson: params.cleaningMetaJson }
+            : {}),
+        })
+        .where(eq(schema.documents.id, params.documentId))
+        .run();
+
+      const insertFts = this.sqlite.prepare(
+        "INSERT INTO chunks_fts(seg_tokens, chunk_id, style_id) VALUES (?, ?, ?)",
+      );
+      for (const ch of params.chunks) {
+        this.db
+          .insert(schema.chunks)
+          .values({
+            id: ch.id,
+            documentId: params.documentId,
+            styleId: params.styleId,
+            channel: ch.channel,
+            lang: ch.lang,
+            isHeldOut: ch.isHeldOut,
+            chunkIndex: ch.chunkIndex,
+            text: ch.text,
+            segTokens: ch.segTokens,
+          })
+          .run();
+        insertFts.run(ch.segTokens, ch.id, params.styleId);
+      }
+    });
+    tx();
+  }
+
+  deleteDocumentAndFts(documentId: string): void {
+    const tx = this.sqlite.transaction(() => {
+      this.sqlite
+        .prepare("DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id = ?)")
+        .run(documentId);
+      this.db.delete(schema.documents).where(eq(schema.documents.id, documentId)).run();
     });
     tx();
   }

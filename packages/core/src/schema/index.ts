@@ -62,6 +62,28 @@ export const ModelBindingSchema = z.object({
   reasoningEffort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]).optional(),
 });
 
+export type CorpusCleanMode = "standard" | "strict" | "off";
+
+export interface CorpusCleaningConfig {
+  mode?: CorpusCleanMode;
+  stripPlatformChrome?: boolean;
+  stripCrossDocBoilerplate?: boolean;
+  stripPromoTails?: boolean;
+  stripGuestQuotes?: boolean;
+  stripNewsRoundups?: boolean;
+  authorAliases?: string[];
+}
+
+export interface CleaningRemovalStats {
+  platformChromeLines: number;
+  promoTailBlocks: number;
+  crossDocBoilerplateBlocks: number;
+  guestQuoteBlocks: number;
+  newsRoundupBlocks: number;
+  charsBefore: number;
+  charsAfter: number;
+}
+
 export interface RealTalkConfig {
   dataDir: string;
   providers: Record<string, ProviderConfig>;
@@ -95,6 +117,7 @@ export interface RealTalkConfig {
   };
   corpus?: {
     footerPatterns?: string[];
+    cleaning?: CorpusCleaningConfig;
   };
   antislop?: {
     whitelistTerms?: string[];
@@ -163,6 +186,17 @@ export const RealTalkConfigSchema = z.object({
   corpus: z
     .object({
       footerPatterns: z.array(z.string()).optional(),
+      cleaning: z
+        .object({
+          mode: z.enum(["standard", "strict", "off"]).optional(),
+          stripPlatformChrome: z.boolean().optional(),
+          stripCrossDocBoilerplate: z.boolean().optional(),
+          stripPromoTails: z.boolean().optional(),
+          stripGuestQuotes: z.boolean().optional(),
+          stripNewsRoundups: z.boolean().optional(),
+          authorAliases: z.array(z.string()).optional(),
+        })
+        .optional(),
     })
     .optional(),
   antislop: z
@@ -369,7 +403,14 @@ export interface StyleProfile {
   };
 }
 
-export type ProseRejectReason = "binary" | "not-prose" | "unsegmented" | "too-short";
+export type ProseRejectReason =
+  | "binary"
+  | "not-prose"
+  | "unsegmented"
+  | "too-short"
+  | "retweet"
+  | "guest-or-interview"
+  | "news-roundup";
 
 export interface ProseVerdict {
   accepted: boolean;
@@ -395,6 +436,7 @@ export interface IngestReport {
   skippedDuplicates: number;
   skippedUnreadable: number;
   skippedReasons: Partial<Record<ProseRejectReason, number>>;
+  cleaningSummary?: CleaningRemovalStats;
 }
 
 export interface RetrievedExemplar {

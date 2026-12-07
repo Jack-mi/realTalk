@@ -1,4 +1,5 @@
 import twitterText from "twitter-text";
+import { stripPlatformBoilerplateLines } from "../cleaning/index.js";
 import type {
   Channel,
   ChannelSpec,
@@ -107,62 +108,9 @@ export function normalizeForLineup(text: string, lang?: Lang): string {
   out = stripMarkdownToPlainText(out);
   // Normalize list markers (- / * / •) to plain sentences/lines without markdown list syntax
   out = out.replace(/^[ \t]*[-*•]\s+/gm, "");
-  // Strip common scraped blog/feed/WeChat standalone metadata lines
-  const lines = out.split("\n").filter((line) => {
-    const t = line.trim();
-    if (!t) return true;
-    // Standalone English date lines like "16th November 2026", "Nov 16, 2026", "2026-11-16"
-    if (
-      /^(?:posted(?:\s+on)?\s+)?(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?),?\s+\d{4}\.?$/i.test(
-        t,
-      )
-    ) {
-      return false;
-    }
-    if (/^(?:posted(?:\s+on)?\s+)?\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?Z?)?$/i.test(t)) {
-      return false;
-    }
-    // Standalone scraped nav/share/subscribe or formal-doc PDF pagination boilerplate
-    if (
-      /^(?:subscribe|share this post|read more|next post|previous post|comments|permalink|tags?:|page\s+\d+(?:\s+of\s+\d+)?|confidential|draft)$/i.test(
-        t,
-      )
-    ) {
-      return false;
-    }
-    if (/^(?:[-—–]\s*\d+\s*[-—–]|\d+\s*\/\s*\d+)$/.test(t)) {
-      return false;
-    }
-    if (effectiveLang === "zh") {
-      if (
-        /^(?:第\s*\d+\s*页(?:\s*[/共]\s*第?\s*\d+\s*页)?|机密|内部资料|仅供内部参考)$/.test(t)
-      ) {
-        return false;
-      }
-      // Chinese date/timestamp lines like "2026年12月7日", "2026年12月7日 20:00", "2026年12月7日 20:30 发表于北京"
-      if (
-        /^(?:发布于|发表于|写于|更新于)?\s*\d{4}年\d{1,2}月\d{1,2}日(?:\s+\d{1,2}:\d{2})?(?:\s*(?:发表于|发布于)\S+)?$/.test(
-          t,
-        )
-      ) {
-        return false;
-      }
-      if (/^(?:发表于|发布于|收录于合集|以下文章来源于|转载自|来源[：:]|作者[：:]|编辑[：:]|原创\s+\S+)/.test(t) && t.length <= 40) {
-        return false;
-      }
-      // Common WeChat / Zhihu / Chinese blog footer boilerplate and image placeholders
-      if (
-        /^(?:原创|点击蓝字关注.*|阅读原文|喜欢作者|赞赏|在看|转发|分享|收藏|往期推荐|往期精选|关注公众号.*|长按(?:识别)?二维码.*|扫码关注.*|\[?图片\]?|End\.?|—\s*END\s*—|完)$/i.test(
-          t,
-        )
-      ) {
-        return false;
-      }
-    }
-    return true;
-  });
-  return lines
-    .join("\n")
+  // Strip common scraped blog/feed/WeChat/PDF standalone metadata lines using shared helper
+  out = stripPlatformBoilerplateLines(out, effectiveLang).text;
+  return out
     .replace(/[ \t]+$/gm, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

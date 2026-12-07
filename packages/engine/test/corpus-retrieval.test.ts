@@ -1,13 +1,16 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SampleSource } from "@realtalk/core";
 import { RealTalkError } from "@realtalk/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   assertSafePublicUrl,
   chunkCleanProse,
   ingestSamples,
+  MockLlmClient,
   RealTalkStore,
+  recleanStyleCorpus,
   SqliteRetrievalService,
 } from "../src/index.js";
 
@@ -155,6 +158,98 @@ describe("corpus ingestion, SSRF guard & FTS5 retrieval", () => {
     expect(chunks.length).toBe(2);
     expect(chunks[0]!.text).toContain("一、关于案件事实认定");
     expect(chunks[1]!.text.startsWith("二、关于量刑从轻情节")).toBe(true);
+    store.close();
+  });
+
+  it("persists rawText, runs cross-doc boilerplate & optional LLM semantic scrub, and recleans without altering valid prose", async () => {
+    const store = new RealTalkStore(":memory:");
+    store.createStyle({ id: "mixed-blogger", name: "技术博主" });
+
+    const bodyTopics = [
+      "PostgreSQL 索引统计信息漂移的诊断步骤与直方图调整策略。",
+      "Rust 异步调度器里跨线程唤醒开销的火焰图排查与优化。",
+      "Kubernetes Pod 优雅退出时请求截断的抓包日志还原实录。",
+      "Redis 大键值分片在秒杀链路下的长尾延迟优化对比测试。",
+      "DuckDB 扫描 Parquet 列式存储时的分区裁剪与谓词下推实践。",
+      "Node 内存泄漏排查里 AbortController 事件监听未清理定位。",
+    ];
+    const sources: SampleSource[] = bodyTopics.map((topic, i) => ({
+      kind: "text" as const,
+      title: `post-${i}`,
+      channel: "wechat" as const,
+      content: [
+        `原创 技术博主 杂谈\n2026年12月7日 发表于北京\n\n这是第 ${i + 1} 篇实战笔记：我们深入排查了${topic}把系统长尾毛刺压到了三十毫秒以下。`,
+        `另外第 ${10 + i} 期内部工程实战课程正在招募，扫码关注公众号或回复关键词领取优惠名额：https://example.com/c/${i}`,
+        i === 0 ? "以下为嘉宾原话，我觉得这段很有启发：这是嘉宾的总结一句话，我个人完全认同。" : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    }));
+
+    // Include one pure retweet and one news roundup that must be rejected cleanly
+    sources.push(
+      {
+        kind: "text" as const,
+        title: "rt-only",
+        channel: "x" as const,
+        content: "RT @someone: Great benchmark post!",
+      },
+      {
+        kind: "text" as const,
+        title: "news-only",
+        channel: "newsletter" as const,
+        content: [
+          "## 本周 AI 资讯速览",
+          "",
+          "- 新模型发布细节见 [公告](https://example.com/a)",
+          "- 开源框架升级详情见 [日志](https://example.com/b)",
+          "- 芯片驱动性能更新见 [博客](https://example.com/c)",
+          "- 评测工具链新特性见 [仓库](https://example.com/d)",
+        ].join("\n"),
+      },
+    );
+
+    const dry = await ingestSamples(store, "mixed-blogger", sources, { dryRun: true });
+    expect(dry.added).toBe(6);
+    expect(dry.skippedReasons.retweet).toBe(1);
+    expect(dry.skippedReasons["news-roundup"]).toBe(1);
+    expect(dry.cleaningSummary?.promoTailBlocks).toBeGreaterThan(0);
+    expect(store.listDocuments("mixed-blogger")).toHaveLength(0);
+
+    // Real ingest with optional Layer 4 llmClean on borderline suspicious block
+    const cleanLlm = new MockLlmClient({
+      responder: ({ kind, system }) => {
+        if (kind === "object" && system.includes("corpus noise classifier")) {
+          return { decisions: [{ index: 0, action: "keep" }] };
+        }
+        return {};
+      },
+    });
+    const rep = await ingestSamples(store, "mixed-blogger", sources, {
+      llmClean: true,
+      llm: cleanLlm,
+    });
+    expect(rep.added).toBe(6);
+
+    const stored = store.listDocuments("mixed-blogger");
+    expect(stored).toHaveLength(6);
+    for (const d of stored) {
+      expect(d.rawText).toContain("发表于北京");
+      expect(d.cleanText).not.toContain("发表于北京");
+      expect(d.cleanText).not.toContain("内部工程实战课程");
+      expect(d.cleaningMetaJson).toBeTruthy();
+    }
+
+    // Reclean dry-run and actual mode off -> strict
+    const recleanDry = await recleanStyleCorpus({
+      store,
+      styleId: "mixed-blogger",
+      mode: "strict",
+      dryRun: true,
+    });
+    expect(recleanDry.scannedDocs).toBe(6);
+    expect(recleanDry.removedDocs).toBe(0);
+
     store.close();
   });
 });
