@@ -12,6 +12,48 @@ export const StyleRegisterSchema = z.enum(["editorial", "formal_doc"]);
 export type StylePerspective = "first_person" | "institutional" | "third_person";
 export const StylePerspectiveSchema = z.enum(["first_person", "institutional", "third_person"]);
 
+export type ShortPostKind = "original" | "quote" | "reply";
+export const ShortPostKindSchema = z.enum(["original", "quote", "reply"]);
+
+export interface SurfaceAllowances {
+  emoji_max: number;
+  emoji_opener_allowed: boolean;
+  exclamation_max: number;
+  hashtags_max: number;
+  period_end_allowed?: boolean;
+  multi_paragraph_allowed?: boolean;
+  lowercase_start_preferred?: boolean;
+  exemplar_counts: {
+    emoji: number;
+    emoji_opener: number;
+    exclamation: number;
+    hashtag: number;
+    period_end: number;
+    multi_paragraph: number;
+    lowercase_start: number;
+    of: number;
+  };
+  rule: string;
+  at_mentions_allowed: false;
+}
+
+export interface ShortPostGroundingPack {
+  source_specifics: string[];
+  author_specifics: string[];
+  specifics: string[];
+  author_posts: Array<{ id?: string; kind?: string; text: string }>;
+  context_text?: string;
+}
+
+export interface ShortPostPromptContext {
+  kind: ShortPostKind;
+  allowances?: SurfaceAllowances;
+  groundingPack?: ShortPostGroundingPack;
+  contextText?: string;
+  sourceWords?: number;
+  hardMaxWords?: number;
+}
+
 export interface StyleCalibration {
   exemptRuleIds: string[];
   exemptTerms: string[];
@@ -662,6 +704,7 @@ export interface AgentWriterInput {
   variantIndex?: number;
   targetLength?: number;
   targetLengthRange?: { min: number; target: number; max: number };
+  shortPost?: ShortPostPromptContext;
 }
 
 export interface AgentCriticFlaggedSpan {
@@ -701,6 +744,8 @@ export interface GenerateRequest {
   workspaceId?: string;
   attachments?: AttachmentInput[];
   sessionId?: string;
+  postKind?: ShortPostKind;
+  quotedPost?: string;
 }
 
 export const GenerateRequestSchema = z.object({
@@ -724,6 +769,8 @@ export const GenerateRequestSchema = z.object({
     )
     .optional(),
   sessionId: z.string().optional(),
+  postKind: ShortPostKindSchema.optional(),
+  quotedPost: z.string().optional(),
 });
 
 export interface SessionRespondRequest {
@@ -1053,9 +1100,7 @@ export interface ShortPostEvalReport {
   avgStylometricDistance: number;
   passed: boolean;
   regressions: string[];
-  rolesUsed: Partial<
-    Record<AgentRole, { provider: string; model: string; family: ModelFamily }>
-  >;
+  rolesUsed: Partial<Record<AgentRole, { provider: string; model: string; family: ModelFamily }>>;
   items: ShortPostEvalItemReport[];
 }
 
