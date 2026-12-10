@@ -4,6 +4,7 @@ import type {
   CompiledArtifact,
   DocLengthStats,
   Lang,
+  ShortPostKind,
   StylePerspective,
   StyleRegister,
 } from "@realtalk/core";
@@ -12,6 +13,7 @@ export interface PromptRegisterContext {
   register?: StyleRegister;
   perspective?: StylePerspective;
   allowedSelfReferences?: string[];
+  shortPostKind?: ShortPostKind;
 }
 
 export interface PromptTrack {
@@ -60,6 +62,7 @@ export interface PromptTrack {
   buildCriticSystem(
     params: { channelSpec: ChannelSpec; compiled?: CompiledArtifact } & PromptRegisterContext,
   ): string;
+  buildSpanRewriterSystem(params: { channelSpec: ChannelSpec } & PromptRegisterContext): string;
   buildParagraphMismatchAlert(params: {
     draftParas: number;
     p25: number;

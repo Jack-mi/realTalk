@@ -29,8 +29,8 @@ import {
   improveStyleFromObservations,
   indexStyleEmbeddings,
   ingestSamples,
-  mineAntiSlopRules,
   MockLlmClient,
+  mineAntiSlopRules,
   RealTalkEngine,
   RealTalkStore,
   recleanStyleCorpus,
@@ -305,7 +305,11 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .option("--limit <n>", "Max RSS/site items to ingest", (v) => Number.parseInt(v, 10))
     .option("-c, --channel <channel>", "Channel tag (x, newsletter, xiaohongshu, wechat, doc)")
     .option("--clean-mode <mode>", "Cleaning mode (standard, strict, off)")
-    .option("--llm-clean", "Use fast LLM classifier on shortlisted promo/quote/news paragraphs", false)
+    .option(
+      "--llm-clean",
+      "Use fast LLM classifier on shortlisted promo/quote/news paragraphs",
+      false,
+    )
     .option("--min-chars <n>", "Skip samples shorter than N characters (e.g. 100 for X)", (v) =>
       Number.parseInt(v, 10),
     )
@@ -374,7 +378,11 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .command("clean <styleId>")
     .description("Re-run Corpus Cleaning 2.0 on stored documents (use --dry-run to audit first)")
     .option("--clean-mode <mode>", "Cleaning mode (standard, strict, off)")
-    .option("--llm-clean", "Use fast LLM classifier on shortlisted promo/quote/news paragraphs", false)
+    .option(
+      "--llm-clean",
+      "Use fast LLM classifier on shortlisted promo/quote/news paragraphs",
+      false,
+    )
     .option("--dry-run", "Preview removals without modifying SQLite", false)
     .action(
       async (
@@ -411,7 +419,9 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .option("--register <mode>", "Register calibration mode (auto, editorial, formal_doc)", "auto")
     .action(async (styleId: string, opts: { register?: string }) => {
       await withEngine("style:build", async ({ engine, json }) => {
-        const registerMode = z.enum(["auto", "editorial", "formal_doc"]).parse(opts.register ?? "auto");
+        const registerMode = z
+          .enum(["auto", "editorial", "formal_doc"])
+          .parse(opts.register ?? "auto");
         const profile = await engine.synthesizeProfile(styleId, { register: registerMode });
         outputResult(
           json,
@@ -698,6 +708,8 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     )
     .option("--prompt-template <name>", "Expand a saved prompt template before writing")
     .option("--attach <files...>", "Local text/code attachments for grounding")
+    .option("--kind <kind>", "Short-post kind for X channel (original | quote | reply)")
+    .option("--quoted-post <text>", "Quoted or target post text for X quote/reply generation")
     .action(
       async (
         promptText: string,
@@ -711,6 +723,8 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           drafts: number;
           promptTemplate?: string;
           attach?: string[];
+          kind?: string;
+          quotedPost?: string;
         },
       ) => {
         await withEngine("write", async ({ engine, json, progress }) => {
@@ -731,6 +745,8 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
             numDrafts: opts.drafts,
             promptTemplate: opts.promptTemplate,
             attachments: attachments.length > 0 ? attachments : undefined,
+            postKind: opts.kind,
+            quotedPost: opts.quotedPost,
           });
 
           const res = await engine.generate(req, progress);
@@ -959,11 +975,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .option("--baseline", "Compare against raw zero-shot prompt baseline", false)
     .option("--rubric", "Score each item with 6-dimension Rubric", false)
     .option("--dataset <datasetId>", "Run against a specific frozen eval dataset ID")
-    .option(
-      "--concurrency <n>",
-      "Max concurrent judge/eval calls",
-      (v) => Number.parseInt(v, 10),
-    )
+    .option("--concurrency <n>", "Max concurrent judge/eval calls", (v) => Number.parseInt(v, 10))
     .action(
       async (
         styleId: string,
@@ -1004,11 +1016,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .description("Run A/A Blind Lineup sanity check using authentic held-out docs as drafts")
     .option("--samples <n>", "Number of held-out docs to test", (v) => Number.parseInt(v, 10), 5)
     .option("--shuffles <n>", "Shuffles per doc", (v) => Number.parseInt(v, 10))
-    .option(
-      "--concurrency <n>",
-      "Max concurrent judge calls",
-      (v) => Number.parseInt(v, 10),
-    )
+    .option("--concurrency <n>", "Max concurrent judge calls", (v) => Number.parseInt(v, 10))
     .action(
       async (
         styleId: string,
@@ -1064,19 +1072,26 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .option("-s, --style <styleId>", "Evaluate an existing stored style against the fixture")
     .option("--baseline", "Compare against raw zero-shot short-post baseline", false)
     .option("--rubric", "Score each draft with 6-dimension Rubric", false)
-    .option("--seed <n>", "Fixed PRNG seed for Blind Lineup shuffles", (v) => Number.parseInt(v, 10), 42)
+    .option(
+      "--seed <n>",
+      "Fixed PRNG seed for Blind Lineup shuffles",
+      (v) => Number.parseInt(v, 10),
+      42,
+    )
     .option("--max <n>", "Max eval items to run", (v) => Number.parseInt(v, 10))
     .option("--min-fool <n>", "Fail if realTalkAvgFoolScore drops below threshold", (v) =>
       Number.parseFloat(v),
     )
-    .option("--max-slop <n>", "Fail if avgSlopPer1k exceeds threshold", (v) =>
-      Number.parseFloat(v),
-    )
+    .option("--max-slop <n>", "Fail if avgSlopPer1k exceeds threshold", (v) => Number.parseFloat(v))
     .option("--max-slop-score <n>", "Fail if avgSlopScore exceeds threshold", (v) =>
       Number.parseFloat(v),
     )
     .option("--allow-same-family", "Allow running even if critic/judge shares model family", false)
-    .option("--mock", "Use deterministic offline MockLlmClient for CI fixture regression checks", false)
+    .option(
+      "--mock",
+      "Use deterministic offline MockLlmClient for CI fixture regression checks",
+      false,
+    )
     .action(
       async (opts: {
         fixture?: string;
@@ -1095,12 +1110,12 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           const globalOpts = program.opts<{ dataDir?: string; json?: boolean }>();
           const jsonMode = Boolean(globalOpts.json);
           const baseDir = deps.cwd ?? process.cwd();
-          const fixturePath = resolve(
-            baseDir,
-            opts.fixture ?? "evals/short-post/ci-fixture.json",
-          );
+          const fixturePath = resolve(baseDir, opts.fixture ?? "evals/short-post/ci-fixture.json");
           if (!existsSync(fixturePath)) {
-            throw new RealTalkError("VALIDATION_ERROR", `Short-post fixture not found: ${fixturePath}`);
+            throw new RealTalkError(
+              "VALIDATION_ERROR",
+              `Short-post fixture not found: ${fixturePath}`,
+            );
           }
           const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as ShortPostFixture;
           const mockConfig = loadConfig({
@@ -1261,8 +1276,16 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .option("--author <handle>", "Source post author handle (e.g. @karpathy)")
     .option("--angle <hint>", "Optional reply angle or concrete point to make")
     .option("--watch <context>", "Optional watch-list / builder context note")
-    .option("--verify", "Run Blind Lineup + Rubric verification (requires cross-family judge)", false)
-    .option("--allow-same-family", "Allow running without distinct cross-family critic/judge", false)
+    .option(
+      "--verify",
+      "Run Blind Lineup + Rubric verification (requires cross-family judge)",
+      false,
+    )
+    .option(
+      "--allow-same-family",
+      "Allow running without distinct cross-family critic/judge",
+      false,
+    )
     .action(
       async (
         postFile: string | undefined,

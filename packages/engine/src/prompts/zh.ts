@@ -85,7 +85,7 @@ export const ZH_PROMPT_TRACK: PromptTrack = {
       "核心要求 1（去归属直述）：所有字段必须用中文写成【无归属的直接命题】，严禁出现「作者认为」「本文指出」「文章提到」「原作者主张」「该观点表示」等转述措辞。thesis 必须直接写论断本身，而不是转述谁说了什么。",
       "核心要求 2（剥离修辞）：彻底剥离作者的口头禅、情绪感叹、标志性比喻和个人梗，避免风格线索直接泄露到 Brief 里。",
       "核心要求 3（死守硬事实）：完整原样保留一切可核验的具体信息——数字、实测指标、版本号、金额、时间、公司/产品/人名、案例细节、命令与路径、链接，全部放入 concreteFacts。",
-      "核心要求 4（保留引文与一手产物）：如果原文在点评或引用他人言论/帖子/书摘/论文，必须把关键原引文及出处原样放入 primaryQuotes（例如「张三：\"原话\"」），绝不让写手面对“隐形引文”空谈；把具体技术产物（API、命令、代码符号、书名/项目名、URL）放入 artifacts。",
+      '核心要求 4（保留引文与一手产物）：如果原文在点评或引用他人言论/帖子/书摘/论文，必须把关键原引文及出处原样放入 primaryQuotes（例如「张三："原话"」），绝不让写手面对“隐形引文”空谈；把具体技术产物（API、命令、代码符号、书名/项目名、URL）放入 artifacts。',
       '返回 JSON：{ "thesis": string, "targetAudience": string, "keyEvidence": string[], "stance": string, "constraints": string[], "concreteFacts": string[], "primaryQuotes": string[], "artifacts": string[] }。',
     ].join("\n");
   },
@@ -204,7 +204,9 @@ export const ZH_PROMPT_TRACK: PromptTrack = {
         "请对照 StyleProfile 与 MasterBrief 对正式中文文档草稿执行结构与口径审校，输出更严谨、更符合目标文档体例的 revisedDraft。",
         "正式文档审校清单：",
         "1. 校准开篇与结构骨架：删除空洞背景废话，按 STYLE GUIDE 维护真实的章节层级与收尾习惯（切勿机械删掉语料本身常用的正式归纳词或格式结语）。",
-        "2. 视角与口径一致性检查：" + refNote + " 清除不合语域的口语感叹或 Brief 元转述语（「作者认为」「该原材料显示」）。",
+        "2. 视角与口径一致性检查：" +
+          refNote +
+          " 清除不合语域的口语感叹或 Brief 元转述语（「作者认为」「该原材料显示」）。",
         "3. 事实与占位符零幻觉守卫：删除任何无 MasterBrief/源稿依据的新增事实、编号或指标，删除未落地占位符（[链接] / <!-- 图：... -->）；如涉及 [[MASK_xxx]] 占位符必须原样保留。",
         "4. 清理通用 AI 套话：删除「值得注意的是」「不可否认的是」「充分彰显了」「赋能/抓手/闭环」「在这个快速变化的时代」等空洞措辞与同义重复。",
         "5. 对齐真实段落密度与全角标点规范，保持严谨、客观、克制的书面节奏。",
@@ -234,6 +236,16 @@ export const ZH_PROMPT_TRACK: PromptTrack = {
     ]
       .filter(Boolean)
       .join("\n");
+  },
+
+  buildSpanRewriterSystem({ channelSpec }) {
+    return [
+      "你是 Writer agent（局部定向修订）。",
+      "只修改 Critic 标出的问题片段（flaggedSpans / issues），未标出的句子与段落原样保留。",
+      "严禁编造 MASTER BRIEF 之外的新事实或数字，必须原样保留所有 [[MASK_xxx]] 占位符。",
+      `目标渠道：${channelSpec.channel}。${channelSpec.systemNotes}`,
+      '返回 JSON：{ "rawText": string }。',
+    ].join("\n");
   },
 
   buildParagraphMismatchAlert({ draftParas, p25, p50, p75 }) {

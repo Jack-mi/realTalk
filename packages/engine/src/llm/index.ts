@@ -15,6 +15,9 @@ import {
 } from "@realtalk/core";
 import type { RealTalkStore } from "../store/index.js";
 
+const QUOTA_EXHAUSTED_RE =
+  /额度已使用完毕|当前剩余额度为\s*0|额度已用完|insufficient_quota|quota_exceeded|daily quota/i;
+
 export function extractJsonFromText(raw: string): unknown {
   const trimmed = raw.trim();
   // Only unwrap a fence that wraps the whole reply; a ```bash block inside a JSON
@@ -107,7 +110,9 @@ function localNodeHttpFetch(
           resolve(
             new Response(text, {
               status,
-              headers: { "content-type": String(res.headers["content-type"] ?? "application/json") },
+              headers: {
+                "content-type": String(res.headers["content-type"] ?? "application/json"),
+              },
             }),
           );
         });
@@ -157,6 +162,7 @@ export class HttpLlmClient implements LlmClient {
   private readonly requestTimeoutMs: number;
   private readonly store?: RealTalkStore;
   private readonly operationLabel: string;
+  private writerQuotaExhausted = false;
 
   constructor(
     private readonly config: RealTalkConfig,
@@ -280,16 +286,26 @@ export class HttpLlmClient implements LlmClient {
           return (await res.json()) as J;
         }
         lastStatus = res.status;
+        const errBody = await res.text().catch(() => "");
+        if (QUOTA_EXHAUSTED_RE.test(errBody)) {
+          throw new RealTalkError(
+            "LLM_RATE_LIMITED",
+            `LLM quota exhausted (HTTP ${res.status}): ${errBody.slice(0, 300)}`,
+            { quotaExhausted: true, status: res.status },
+          );
+        }
         if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
           await sleep(this.retryBaseMs * 2 ** attempt);
           continue;
         }
-        const errBody = await res.text().catch(() => "");
         throw new Error(`LLM HTTP ${res.status}: ${errBody.slice(0, 300)}`);
       } catch (err) {
         lastError = err;
         // Do not retry non-transient 4xx HTTP errors we threw explicitly above
-        if (err instanceof Error && err.message.startsWith("LLM HTTP ")) {
+        if (
+          (err instanceof Error && err.message.startsWith("LLM HTTP ")) ||
+          (err instanceof RealTalkError && err.details?.quotaExhausted === true)
+        ) {
           throw err;
         }
         if (attempt < 2) {
@@ -419,11 +435,77 @@ export class HttpLlmClient implements LlmClient {
     return (json.embeddings ?? []).map((e) => e.values ?? []);
   }
 
+  private resolveFridayQuotaFallback(resolved: {
+    binding: ModelBinding;
+    provider: ProviderConfig;
+    apiKey: string;
+    family: ModelFamily;
+  }): {
+    binding: ModelBinding;
+    provider: ProviderConfig;
+    apiKey: string;
+    family: ModelFamily;
+  } | null {
+    if (resolved.binding.model !== "catpaw-cli/gemini-4-neon") return null;
+    const fridayProvider = this.config.providers.friday;
+    if (fridayProvider) {
+      const fridayKey = this.env[fridayProvider.apiKeyEnv];
+      if (fridayKey) {
+        return {
+          binding: { ...resolved.binding, provider: "friday", model: "friday/gemini-4-neon" },
+          provider: fridayProvider,
+          apiKey: fridayKey,
+          family: "google",
+        };
+      }
+    }
+    return {
+      binding: { ...resolved.binding, model: "friday/gemini-4-neon" },
+      provider: resolved.provider,
+      apiKey: resolved.apiKey,
+      family: "google",
+    };
+  }
+
   private async invokeRaw<T>(
     params: LlmGenerateParams<T>,
     expectJson: boolean,
   ): Promise<LlmResult<string>> {
-    const { binding, provider, apiKey, family } = this.resolveBinding(params.role);
+    const primary = this.resolveBinding(params.role);
+    if (this.writerQuotaExhausted) {
+      const fallback = this.resolveFridayQuotaFallback(primary);
+      if (fallback) {
+        return this.invokeWithBinding(fallback, params, expectJson);
+      }
+    }
+    try {
+      return await this.invokeWithBinding(primary, params, expectJson);
+    } catch (err) {
+      const isQuotaError =
+        (err instanceof RealTalkError && err.details?.quotaExhausted === true) ||
+        (err instanceof Error && QUOTA_EXHAUSTED_RE.test(err.message));
+      if (isQuotaError) {
+        const fallback = this.resolveFridayQuotaFallback(primary);
+        if (fallback) {
+          this.writerQuotaExhausted = true;
+          return this.invokeWithBinding(fallback, params, expectJson);
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async invokeWithBinding<T>(
+    resolved: {
+      binding: ModelBinding;
+      provider: ProviderConfig;
+      apiKey: string;
+      family: ModelFamily;
+    },
+    params: LlmGenerateParams<T>,
+    expectJson: boolean,
+  ): Promise<LlmResult<string>> {
+    const { binding, provider, apiKey, family } = resolved;
     const temperature = params.temperature ?? binding.temperature ?? 0.7;
 
     if (provider.type === "openai" || provider.type === "openrouter") {

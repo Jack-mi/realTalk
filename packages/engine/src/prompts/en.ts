@@ -1,4 +1,167 @@
+import type { ShortPostKind } from "@realtalk/core";
 import type { PromptTrack } from "./types.js";
+
+export interface ShortPostPromptRules {
+  writerRules: readonly string[];
+  criticCheck: readonly string[];
+  spanRule: string;
+}
+
+export const SHORT_POST_V61_RULES: Record<ShortPostKind, ShortPostPromptRules> = {
+  original: {
+    writerRules: [
+      "ORIGINAL-POST REGISTER RULES (v3, override any conflicting habit in STYLE PROFILE or EXEMPLARS):",
+      '- Write like the person typing a quick post, not a brand, launch or devrel announcement. No marketing or press-release register: no hype adjectives (incredible, exciting, huge, game-changer, blazing, seamless, powerful), no "We\'re excited/thrilled", no "Introducing", no polished feature-list sentence.',
+      '- No call to action. Never end with or add "Try it today!", "Check it out", "Give it a try/spin", "Learn more", "Let us know what you think", "Don\'t miss". If the brief\'s facts themselves contain a request (e.g. report errors), state it plainly without adding a new one.',
+      "- Emoji, exclamation marks and hashtags: follow AUTHOR SURFACE ALLOWANCES in the prompt. Where an allowance is 0 or false, use none. Never open with an emoji unless emoji_opener_allowed is true.",
+      "- No polished coda: stop on the last concrete fact. No summary line, aphorism, hype tagline, rhetorical flourish or sign-off at the end.",
+      "- Casing, punctuation, paragraphing, line breaks, sentence length and terseness: follow the STYLE PROFILE measurements and the EXEMPLARS, not the wording or layout of the brief.",
+      "- RE-EXPRESS, do not copy. The MASTER BRIEF often repeats the original post's wording (thesis, concreteFacts, primaryQuotes). Do not reuse its sentences or word order: keep exact names, numbers, versions and links, but rephrase everything else in the author's own words. Never reproduce a run of 6 or more consecutive words from the brief unless it is a name, number or link.",
+      "- NO @-MENTIONS (base rule for every post kind: original, quote, reply): never write an @handle (the @ character followed by a username), even if the brief, the source post, the style profile or the exemplars contain one. If a person, company or product must be named, use the plain name without @.",
+      "- Length: the LENGTH RANGE is a target for a post with enough facts. The brief's facts take precedence: if they support fewer words, write fewer words rather than pad.",
+      "V6.1 STYLE & STRUCTURE RULES (hard constraints on original posts; override soft habits):",
+      "- Single observation, single paragraph when the source is 1 paragraph: do NOT split a 1-paragraph source into a two-paragraph setup -> payoff arc. Only add a second sentence if it carries a distinct concrete detail.",
+      "- Trailing period on short posts (<= 45 words): if the source post does NOT end with a period, do NOT end your post with a period.",
+      '- No three-item Oxford-comma lists ("X, Y, and Z") unless the source itself uses one; keep to 1-2 items or break symmetry naturally.',
+      '- Avoid uplifting, moral, or summarizing closers ("at the end of the day", "that\'s the real...", "this is the future"). Stop on the concrete point.',
+      '- Do not fake casualness: no forced all-lowercase, no "yeah," / "lol" / "tbh" openers unless the EXEMPLARS or the source actually write that way.',
+      '- Ban abstract buzzwords (workflow, workflows, infra, infrastructure, artifact, guardrails, leverage, unlock, ecosystem, at scale, harness, agentic, throughput, abstraction, paradigm, end-to-end) and vague consensus ("teams usually", "everyone", "most people") unless verbatim in the source.',
+      '- Never write physically impossible or blurred passive phrasing (e.g., "changes verify and merge on their own"); keep agency concrete and technically accurate.',
+      "GROUNDING (v6.1): the prompt has a CONCRETE MATERIAL block built only from this author's real posts and the source post.",
+      "- MANDATORY ANCHORING: when SPECIFICS in CONCRETE MATERIAL or MASTER BRIEF is non-empty, you MUST anchor your post on 1-2 concrete specifics (a real tool, product, person, version, number, file/command, or event) that fit the brief's point.",
+      "- Do NOT repeat the same product/model name 3 or more times in a short post; use a pronoun or drop redundant repeats.",
+      "- Never invent facts, names, numbers, products, quotes, or first-hand experiences not present in the MASTER BRIEF or CONCRETE MATERIAL. If nothing fits, stay short and plain.",
+      "- The author's other posts are background for vocabulary and anchors only: do not switch to their topics and do not copy their sentences.",
+      "- NO @-mentions ever.",
+    ],
+    criticCheck: [
+      "8. ORIGINAL-POST REGISTER CHECK (v3). Flag every instance, list it in issues and flaggedSpans with the exact quote, and fix it in revisedDraft:",
+      '   (a) announcement / marketing / press-release register (launch-copy phrasing, hype adjectives, "We\'re excited", polished feature-list sentences) -> rewrite as the author typing a quick post;',
+      '   (b) any call to action ("Try it today!", "Check it out", "Give it a try", "Learn more", invitations to engage) not required by the MASTER BRIEF facts -> delete it;',
+      "   (c) emoji, exclamation marks or hashtags beyond AUTHOR SURFACE ALLOWANCES (or an emoji opener when emoji_opener_allowed is false) -> delete them;",
+      "   (d) polished, aphoristic or hype coda / sign-off -> end on the last concrete fact;",
+      "   (e) cadence, casing, punctuation or line-break mismatch with the STYLE PROFILE / EXEMPLARS -> match them;",
+      "   (f) sentences copied nearly verbatim from the MASTER BRIEF wording (beyond exact names, numbers, links) -> rephrase in the author's words.",
+      "   (g) ANY @-mention (@ followed by a handle) -> remove it; use a plain name only if needed.",
+      "9. V6.1 CHECK. Flag every instance in issues and flaggedSpans with the exact quote, and fix it in revisedDraft:",
+      "   (a) a setup -> point -> wrap-up arc, OR splitting a 1-paragraph source into 2+ paragraphs -> merge into one tight observation;",
+      "   (b) a trailing period on a short post (<= 45 words) when the source does not end with a period -> remove the final period;",
+      '   (c) a three-item Oxford-comma list ("X, Y, and Z") not in the source -> trim to 1-2 items;',
+      "   (d) an uplifting, moral, or summarizing closer -> delete it;",
+      '   (e) forced lowercase or "yeah," style casualness the EXEMPLARS do not show -> normalize;',
+      '   (f) abstract buzzwords (workflow, infra, guardrails, leverage, agentic, at scale, end-to-end, etc.) or vague consensus ("teams usually", "everyone") not in the source -> replace with concrete specifics or plain wording;',
+      "   (g) missing concrete anchors when SPECIFICS are available in MASTER BRIEF / CONCRETE MATERIAL, OR repeating the same entity 3+ times -> anchor on 1-2 concrete specifics cleanly;",
+      "   (h) any name, number, product, or experience NOT in the MASTER BRIEF or CONCRETE MATERIAL, or blurred technical agency -> delete or fix it.",
+      "   A draft with ANY (a)-(h) problem must NOT be returned with empty issues.",
+      "   A draft with any (a)-(g) problem must NOT be returned with empty issues.",
+    ],
+    spanRule:
+      'Also obey the ORIGINAL-POST REGISTER RULES: no marketing register, no call to action, no emoji / exclamation marks / hashtags beyond AUTHOR SURFACE ALLOWANCES, no polished coda, follow the style profile cadence, and rephrase near-verbatim brief wording in the author\'s own words (keep exact names, numbers, links). NO @-mentions at all: remove every @handle (use a plain name only if needed). Also (v6.1): keep to one paragraph if the source is one paragraph; keep to one concrete observation with no summarizing closer; remove any trailing period on a short post (<= 45 words) unless the source ends with one; break any 3-item Oxford-comma list ("X, Y, and Z") into 1-2 items; replace abstract buzzwords (workflow, infra, guardrails, leverage, agentic, at scale, end-to-end) and vague consensus ("teams usually") with plain concrete specifics from the MASTER BRIEF or CONCRETE MATERIAL; include 1-2 concrete specifics from the material without repeating any entity 3+ times; never invent facts/names/experiences; no second-person sales opener, no press-release gerund opener, no marketing phrases or decorative emoji.',
+  },
+  quote: {
+    writerRules: [
+      "QUOTE-POST RULES (quote v4; override any conflicting habit in STYLE PROFILE or EXEMPLARS):",
+      "- You are writing the short comment that sits ABOVE a quoted post. Readers see the QUOTED POST directly under your text, so do not summarize, restate, re-list or explain it. React to it, point at it, or add one take of your own, the way the source commentary does.",
+      "- Facts that appear only in the QUOTED POST may be used at most once, as a brief pointer (a name or a number), never re-told. Never reuse 3 or more consecutive words from the QUOTED POST except names and numbers.",
+      "- Length: the source commentary length is the target and HARD MAX is a hard cap. Shorter is fine; never pad.",
+      "- Paragraphs: one paragraph with no blank lines, unless the SOURCE COMMENTARY itself has two paragraphs (SURFACE ALLOWANCES multi_paragraph_allowed=true means exactly that). Exemplars with two paragraphs do not give permission.",
+      "- Ending and casing: if period_end_allowed is false, do not end with a period (end on the last word, a question mark, or a colon that points at the quoted post). If lowercase_start_preferred is true, start with a lowercase letter.",
+      '- Write like the person typing a quick reaction, not a brand, launch or devrel announcement: no hype adjectives, no "We\'re excited", no call to action, no polished coda, tagline or sign-off. Emoji, exclamation marks and hashtags only within SURFACE ALLOWANCES.',
+      '- No invented first-hand authority: do not write "From what I\'ve seen", "in my experience", "I\'ve found/tested/used", "after using", "we\'ve seen" or any claim of personal or insider experience unless the SOURCE COMMENTARY itself says it.',
+      '- No closing forecast, slogan or payoff: do not end with a prediction ("My bet is", "will be the year", "going forward"), a moral, or a "this is what happens when..." line. Stop on the main point.',
+      "- At most 2 facts: the main point plus one supporting detail (one number or one name). Do not stack statistics, features or benefits, and never build a metric -> anecdote -> benefit arc. Fewer than 3 sentences unless the source has more.",
+      '- No re-explaining or generalizing second sentence: if you write a second sentence it must add something new (one concrete detail). Never follow the main point with a line that explains it or widens it ("That means...", "This is why...", "When you...", "which is why..."), and never restate the first sentence in other words. If the first sentence stands alone, stop there.',
+      '- No generic second-person address: do not write "when you\'re...", "if you...", "you can", "you\'ll", "you need" or describe what "you" experience in general. Talk about the specific thing, person or product instead.',
+      "- Prefer ONE concrete detail from the source commentary (a name, a number, a specific feature or event) over abstract commentary; use it instead of a general statement about why the thing matters.",
+      '- No abstract benefit statement: never write a smooth sentence about what a product, API or feature "makes easier", "lets you do", "helps you", or does "without paying / having to", and never call anything "a real win". For launch, API or product sources, name the specific product, number or event the source mentions, or react in the author\'s own voice (a reaction, a question, a half-thought). Do not turn the source into a feature-benefit line.',
+      "- NO @-MENTIONS (base rule for every post kind: original, quote, reply): never write an @handle (the @ character followed by a username), even if the brief, the source commentary, the quoted post, the style profile or the exemplars contain one. If a person, company or product must be named, use the plain name without @.",
+      "- RE-EXPRESS the source commentary in the author's own words; do not copy its sentences (keep exact names, numbers and links).",
+      "V6.1 STYLE & STRUCTURE RULES (hard constraints; override soft habits):",
+      "- Single observation, single paragraph when the source is 1 paragraph: do NOT split a 1-paragraph source into a two-paragraph setup -> payoff arc. Only add a second sentence if it carries a distinct concrete detail.",
+      "- Trailing period on short posts (<= 45 words): if the source post does NOT end with a period, do NOT end your post with a period.",
+      '- No three-item Oxford-comma lists ("X, Y, and Z") unless the source itself uses one; keep to 1-2 items or break symmetry naturally.',
+      '- Avoid uplifting, moral, or summarizing closers ("at the end of the day", "that\'s the real...", "this is the future"). Stop on the concrete point.',
+      '- Do not fake casualness: no forced all-lowercase, no "yeah," / "lol" / "tbh" openers unless the EXEMPLARS or the source actually write that way.',
+      '- Ban abstract buzzwords (workflow, workflows, infra, infrastructure, artifact, guardrails, leverage, unlock, ecosystem, at scale, harness, agentic, throughput, abstraction, paradigm, end-to-end) and vague consensus ("teams usually", "everyone", "most people") unless verbatim in the source.',
+      "GROUNDING (v6.1): the prompt has a CONCRETE MATERIAL block built only from this author's real posts and the source / quoted / parent post.",
+      "- MANDATORY ANCHORING: when SOURCE SPECIFICS is non-empty, anchor your post on 1-2 concrete specifics that fit the brief's point. If SOURCE SPECIFICS is empty, stay plain on-topic and do NOT force unrelated entities from other posts.",
+      "- Do NOT repeat the same product/model name 3 or more times in a short post.",
+      "- Never invent facts, names, numbers, products, quotes, or first-hand experiences not in the MASTER BRIEF or CONCRETE MATERIAL.",
+      "- NO @-mentions ever.",
+    ],
+    criticCheck: [
+      "8. QUOTE-POST CHECK (quote v1). Flag every instance in issues and flaggedSpans with the exact quote, and fix it in revisedDraft:",
+      "   (a) summarizing, restating or explaining the QUOTED POST instead of reacting to it -> cut to a reaction, pointer or one take;",
+      "   (b) longer than HARD MAX words -> cut;",
+      "   (c) more than one paragraph when multi_paragraph_allowed is false; a final period when period_end_allowed is false -> fix;",
+      "   (d) marketing / launch register, hype adjectives, any call to action, polished coda or sign-off -> remove;",
+      "   (e) emoji, exclamation marks or hashtags beyond SURFACE ALLOWANCES -> remove;",
+      "   (f) ANY @-mention (@ followed by a handle) -> remove it; use a plain name only if needed;",
+      '   (h) invented first-hand authority or insider experience ("From what I\'ve seen", "in my experience", "I\'ve tested") that the source commentary does not claim; a closing forecast, slogan, moral or "this is what happens when" payoff; more than 2 facts or a metric -> anecdote -> benefit arc; more than one paragraph when the source commentary has one -> cut each to the single main point;',
+      "   (g) sentences copied nearly verbatim from the source commentary (beyond names, numbers, links) -> rephrase.",
+      '   (i) a second sentence that explains, generalizes or restates the first ("That means...", "This is why...", "When you...") -> delete it and stop on the first point; generic second-person address ("when you\'re...", "if you...", "you can", "you\'ll") -> rewrite about the specific thing; abstract commentary where one concrete detail from the source could stand -> replace with the concrete detail;',
+      '   (j) an abstract benefit statement ("makes X a lot easier", "lets you ...", "without paying / having to", "a real win"), i.e. a smooth feature-benefit sentence built from abstract nouns -> replace with the specific product, number or event from the source, or a plain reaction;',
+      "9. V6.1 CHECK. Flag every instance in issues and flaggedSpans with the exact quote, and fix it in revisedDraft:",
+      "   (a) a setup -> point -> wrap-up arc, OR splitting a 1-paragraph source into 2+ paragraphs -> merge into one tight observation;",
+      "   (b) a trailing period on a short post (<= 45 words) when the source does not end with a period -> remove the final period;",
+      '   (c) a three-item Oxford-comma list ("X, Y, and Z") not in the source -> trim to 1-2 items;',
+      "   (d) an uplifting, moral, or summarizing closer -> delete it;",
+      '   (e) forced lowercase or "yeah," style casualness the EXEMPLARS do not show -> normalize;',
+      '   (f) abstract buzzwords (workflow, infra, guardrails, leverage, agentic, at scale, end-to-end, etc.) or vague consensus ("teams usually", "everyone") not in the source -> replace with concrete specifics or plain wording;',
+      "   (g) missing concrete anchors when SOURCE SPECIFICS are available, OR repeating the same entity 3+ times -> anchor cleanly;",
+      "   (h) any name, number, product, or experience NOT in the MASTER BRIEF or CONCRETE MATERIAL -> delete or replace it.",
+      "   A draft with ANY of these problems must NOT be returned with empty issues.",
+      "   A draft with any (a)-(j) problem must NOT be returned with empty issues.",
+    ],
+    spanRule:
+      'Also obey the QUOTE-POST RULES: do not restate the quoted post, stay under HARD MAX words, one paragraph unless allowed, no final period unless allowed, no marketing register, no call to action, no polished coda, emoji/exclamation/hashtags only within SURFACE ALLOWANCES, and NO @-mentions at all (remove every @handle; use a plain name only if needed). Also: no invented first-hand authority ("from what I\'ve seen", "in my experience"), no closing forecast, slogan or payoff line, at most 2 facts, one paragraph unless the source commentary has two. Also: no generic second-person address ("when you\'re", "if you", "you can"), no second sentence that explains, generalizes or restates the first (delete it), and prefer one concrete detail from the source over abstract commentary. Also: no abstract benefit statement ("makes X easier", "lets you", "without paying", "a real win"); name the specific product, number or event, or react in the author\'s voice. Also (v6.1): keep to one concrete observation with no summarizing closer; if not a reply and the source is one paragraph, keep one paragraph; remove any trailing period on a short non-reply post (<= 45 words) unless the source ends with one; break any 3-item Oxford-comma list into 1-2 items; replace abstract buzzwords and vague consensus with plain concrete specifics from MASTER BRIEF or CONCRETE MATERIAL; keep 1-2 source specifics when available without repeating any entity 3+ times; never invent facts/names/experiences; no second-person sales opener, no press-release gerund opener, no marketing phrases or decorative emoji.',
+  },
+  reply: {
+    writerRules: [
+      "REPLY-POST RULES (reply v1; override any conflicting habit in STYLE PROFILE or EXEMPLARS):",
+      "- You are typing a quick in-thread reply. Readers can see the post you are replying to, so do not summarize, restate or explain it; answer it, react to it, or add one short take in your own words.",
+      "- Length: the source reply length is the target and HARD MAX is a hard cap. Shorter is fine; never pad. One short paragraph unless the SOURCE REPLY itself has two paragraphs.",
+      "- Ending and casing: follow SURFACE ALLOWANCES exactly. If period_end_allowed is false, do not end with a period. If lowercase_start_preferred is true, start with a lowercase letter.",
+      "- Plain conversational register, not a brand, launch or devrel announcement: no hype adjectives, no call to action, no polished coda, tagline or sign-off. Emoji, exclamation marks and hashtags only within SURFACE ALLOWANCES.",
+      '- Do not invent first-hand experience, facts or numbers that the source reply or brief does not contain; no "from what I\'ve seen" / "in my experience" unless the source reply says it.',
+      "- NO @-MENTIONS (base rule for every post kind: original, quote, reply): never write an @handle (the @ character followed by a username), even if the brief, the source reply, the post being replied to, the style profile or the exemplars contain one. If a person, company or product must be named, use the plain name without @.",
+      "- RE-EXPRESS the source reply in the author's own words; do not copy its sentences (keep exact names, numbers and links).",
+      "V6.1 STYLE & STRUCTURE RULES (hard constraints; override soft habits):",
+      "- A reply is one in-the-moment reaction to the post it answers, not a mini argument: one beat, no thesis -> evidence -> conclusion.",
+      '- No three-item Oxford-comma lists ("X, Y, and Z") unless the source itself uses one; keep to 1-2 items or break symmetry naturally.',
+      '- Avoid uplifting, moral, or summarizing closers ("at the end of the day", "that\'s the real...", "this is the future"). Stop on the concrete point.',
+      '- Do not fake casualness: no forced all-lowercase, no "yeah," / "lol" / "tbh" openers unless the EXEMPLARS or the source actually write that way.',
+      '- Ban abstract buzzwords (workflow, workflows, infra, infrastructure, artifact, guardrails, leverage, unlock, ecosystem, at scale, harness, agentic, throughput, abstraction, paradigm, end-to-end) and vague consensus ("teams usually", "everyone", "most people") unless verbatim in the source.',
+      "GROUNDING (v6.1): the prompt has a CONCRETE MATERIAL block built only from this author's real posts and the source / quoted / parent post.",
+      "- MANDATORY ANCHORING: when SOURCE SPECIFICS is non-empty, anchor your post on 1-2 concrete specifics that fit the brief's point. If SOURCE SPECIFICS is empty, stay plain on-topic and do NOT force unrelated entities from other posts.",
+      "- Do NOT repeat the same product/model name 3 or more times in a short post.",
+      "- Never invent facts, names, numbers, products, quotes, or first-hand experiences not in the MASTER BRIEF or CONCRETE MATERIAL.",
+      "- NO @-mentions ever.",
+    ],
+    criticCheck: [
+      "8. REPLY-POST CHECK (reply v1). Flag every instance in issues and flaggedSpans with the exact quote, and fix it in revisedDraft:",
+      "   (a) restating or explaining the post being replied to instead of answering it -> cut to the answer or reaction;",
+      "   (b) longer than HARD MAX words -> cut;",
+      "   (c) more than one paragraph when multi_paragraph_allowed is false; a final period when period_end_allowed is false; a capital first letter when lowercase_start_preferred is true -> fix;",
+      "   (d) marketing / launch register, hype adjectives, call to action, polished coda or sign-off -> remove;",
+      "   (e) emoji, exclamation marks or hashtags beyond SURFACE ALLOWANCES -> remove;",
+      "   (f) ANY @-mention (@ followed by a handle) -> remove it; use a plain name only if needed;",
+      "   (g) invented first-hand experience, facts or numbers not in the source reply or brief; sentences copied nearly verbatim from the source reply -> remove / rephrase.",
+      "9. V6.1 CHECK. Flag every instance in issues and flaggedSpans with the exact quote, and fix it in revisedDraft:",
+      "   (a) a reply arguing in several beats -> cut to a single immediate reaction;",
+      '   (c) a three-item Oxford-comma list ("X, Y, and Z") not in the source -> trim to 1-2 items;',
+      "   (d) an uplifting, moral, or summarizing closer -> delete it;",
+      '   (e) forced lowercase or "yeah," style casualness the EXEMPLARS do not show -> normalize;',
+      '   (f) abstract buzzwords (workflow, infra, guardrails, leverage, agentic, at scale, end-to-end, etc.) or vague consensus ("teams usually", "everyone") not in the source -> replace with concrete specifics or plain wording;',
+      "   (g) missing concrete anchors when SOURCE SPECIFICS are available, OR repeating the same entity 3+ times -> anchor cleanly;",
+      "   (h) any name, number, product, or experience NOT in the MASTER BRIEF or CONCRETE MATERIAL -> delete or replace it.",
+      "   A draft with ANY of these problems must NOT be returned with empty issues.",
+      "   A draft with any (a)-(g) problem must NOT be returned with empty issues.",
+    ],
+    spanRule:
+      "Also obey the REPLY-POST RULES: do not restate the post being replied to, stay under HARD MAX words, one short paragraph unless allowed, follow period/case allowances, no marketing register, no call to action, no polished coda, emoji/exclamation/hashtags only within SURFACE ALLOWANCES, no invented first-hand experience, and NO @-mentions at all (remove every @handle; use a plain name only if needed). Also (v6.1): keep to one concrete observation with no summarizing closer; if not a reply and the source is one paragraph, keep one paragraph; remove any trailing period on a short non-reply post (<= 45 words) unless the source ends with one; break any 3-item Oxford-comma list into 1-2 items; replace abstract buzzwords and vague consensus with plain concrete specifics from MASTER BRIEF or CONCRETE MATERIAL; keep 1-2 source specifics when available without repeating any entity 3+ times; never invent facts/names/experiences; no second-person sales opener, no press-release gerund opener, no marketing phrases or decorative emoji.",
+  },
+};
 
 /**
  * Frozen V3 English long-form & social prompt track (verified 0.708 cross-family foolScore on simon-long).
@@ -81,7 +244,7 @@ export const EN_PROMPT_TRACK: PromptTrack = {
     ].join("\n");
   },
 
-  buildWriterSystem({ channelSpec, register, perspective, allowedSelfReferences }) {
+  buildWriterSystem({ channelSpec, register, perspective, allowedSelfReferences, shortPostKind }) {
     if (register === "formal_doc") {
       const refRule =
         allowedSelfReferences && allowedSelfReferences.length > 0
@@ -118,6 +281,9 @@ export const EN_PROMPT_TRACK: PromptTrack = {
         ? "- X SHORT-POST DISCIPLINE: anchor on at least one concrete noun, tool, artifact, or grounded number from MASTER BRIEF; NEVER restate the target/quoted post back; NEVER use encyclopedic appositives ('X, a new mode of...'), mirrored fake percentages ('99% vs 99.9%'), 'In the 90s... In 2025' / 'Cursor for X' analogies, bland chronological prefaces ('I have been building...'), symmetrical 3-line triads, or circular recap codas ('More products should work like this')."
         : "",
       "- For channel x, never use bullet lists (use natural prose sentences/paragraphs).",
+      channelSpec.channel === "x"
+        ? SHORT_POST_V61_RULES[shortPostKind ?? "original"].writerRules.join("\n")
+        : "",
       'Return JSON: { "rawText": string, "titleOptions"?: string[], "subtitleOrDigest"?: string }.',
     ]
       .filter(Boolean)
@@ -178,7 +344,7 @@ export const EN_PROMPT_TRACK: PromptTrack = {
     ].join("\n");
   },
 
-  buildCriticSystem({ channelSpec, compiled, register, allowedSelfReferences }) {
+  buildCriticSystem({ channelSpec, compiled, register, allowedSelfReferences, shortPostKind }) {
     if (register === "formal_doc") {
       return [
         "You are the EditorialCritic agent for formal structured documents.",
@@ -209,7 +375,25 @@ export const EN_PROMPT_TRACK: PromptTrack = {
         : "",
       compiled ? `Compiled Critic Guidance:\n${compiled.instruction}` : "",
       `Language: en. Channel: ${channelSpec.channel}.`,
+      channelSpec.channel === "x"
+        ? SHORT_POST_V61_RULES[shortPostKind ?? "original"].criticCheck.join("\n")
+        : "",
       'Return JSON: { "issues": string[], "flaggedSpans"?: [{ "quote": string, "issue": string, "instruction"?: string }], "revisedDraft": string }.',
+    ]
+      .filter(Boolean)
+      .join("\n");
+  },
+
+  buildSpanRewriterSystem({ channelSpec, register, shortPostKind }) {
+    return [
+      "You are the Writer agent performing a targeted span-only revision.",
+      "Revise ONLY the flagged spans / issues identified by the cross-family Critic; keep all unflagged sentences verbatim.",
+      "Never invent facts outside MASTER BRIEF and preserve all [[MASK_xxx]] placeholders verbatim.",
+      `Target channel: ${channelSpec.channel}. ${channelSpec.systemNotes}`,
+      channelSpec.channel === "x" && register !== "formal_doc"
+        ? SHORT_POST_V61_RULES[shortPostKind ?? "original"].spanRule
+        : "",
+      'Return JSON: { "rawText": string }.',
     ]
       .filter(Boolean)
       .join("\n");

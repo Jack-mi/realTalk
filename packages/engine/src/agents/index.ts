@@ -9,13 +9,14 @@ import {
   type ChannelSpec,
   type CompiledArtifact,
   computeDocLengthStats,
+  countShortPostWords,
   type DocLengthStats,
   type DraftOutput,
   detectLang,
   type EnMeasurements,
   type Finding,
-  findThirdPersonAttributions,
   type FormattedChannelDraft,
+  findThirdPersonAttributions,
   formatForChannel,
   type GenerateRequest,
   type GenerateResponse,
@@ -43,6 +44,8 @@ import {
   type SessionRespondRequest,
   type ShortPostEvalReport,
   type ShortPostFixture,
+  type ShortPostKind,
+  type ShortPostPromptContext,
   type StyleProfile,
   type StyleRegister,
   segmentSentences,
@@ -73,6 +76,10 @@ import {
 } from "../profile/index.js";
 import { getPromptTrack, type PromptRegisterContext } from "../prompts/index.js";
 import { SqliteRetrievalService } from "../retrieval/index.js";
+import {
+  executeShortPostVariantsPipeline,
+  formatShortPostExtraPrompt,
+} from "../shortpost/index.js";
 import { RealTalkStore } from "../store/index.js";
 
 const InterviewerBriefOnlySchema = z.object({
@@ -461,30 +468,69 @@ export async function runWriter(params: {
     params.input;
   const track = getPromptTrack(params.lang);
   const regCtx = resolveRegisterContext(profile, channelSpec.channel);
-  const system = track.buildWriterSystem({ channelSpec, ...regCtx });
+  const isShortPostXEn =
+    channelSpec.channel === "x" && params.lang === "en" && regCtx.register !== "formal_doc";
+  const shortPost = params.input.shortPost;
+  const styleContext = buildStylePromptContext(
+    profile,
+    channelSpec.channel,
+    params.compiled,
+    params.lang,
+  );
+  const baseSystem = track.buildWriterSystem({
+    channelSpec,
+    ...regCtx,
+    shortPostKind: shortPost?.kind,
+  });
+  const system = isShortPostXEn ? `${baseSystem}\n\nSTYLE PROFILE:\n${styleContext}` : baseSystem;
   const lengthInstruction = track.buildWriterLengthInstruction({
     targetLengthRange: params.input.targetLengthRange,
     targetLength: params.input.targetLength,
   });
-
-  const prompt = [
-    "MASTER BRIEF (facts & stance boundary):",
-    JSON.stringify(brief, null, 2),
-    selectedAngle ? `\nSELECTED ANGLE & OUTLINE:\n${JSON.stringify(selectedAngle, null, 2)}` : "",
+  const extraBlock = shortPost ? formatShortPostExtraPrompt(shortPost).replace(/^\n+/, "") : "";
+  const variationLine =
     variantIndex && variantIndex > 1
       ? `\nCANDIDATE VARIATION #${variantIndex}: Explore a fresh opening hook and pacing variation while staying true to the brief and author voice.`
-      : "",
-    "",
-    "STYLE PROFILE:",
-    buildStylePromptContext(profile, channelSpec.channel, params.compiled, params.lang),
-    "",
-    "EXEMPLARS:",
-    formatExemplarsForPrompt(exemplars),
-    lengthInstruction,
-    retryFeedback && retryFeedback.length > 0
-      ? `\nPREVIOUS BLIND-LINEUP CAUGHT REASONS (FIX THESE TELLS):\n- ${retryFeedback.join("\n- ")}`
-      : "",
-  ]
+      : "";
+
+  const prompt = (
+    isShortPostXEn
+      ? [
+          "MASTER BRIEF (facts & stance boundary):",
+          JSON.stringify(brief, null, 2),
+          selectedAngle
+            ? `\nSELECTED ANGLE & OUTLINE:\n${JSON.stringify(selectedAngle, null, 2)}`
+            : "",
+          "",
+          "EXEMPLARS:",
+          formatExemplarsForPrompt(exemplars),
+          lengthInstruction,
+          retryFeedback && retryFeedback.length > 0
+            ? `\nPREVIOUS BLIND-LINEUP CAUGHT REASONS (FIX THESE TELLS):\n- ${retryFeedback.join("\n- ")}`
+            : "",
+          extraBlock ? `\n${extraBlock}` : "",
+          variationLine,
+        ]
+      : [
+          "MASTER BRIEF (facts & stance boundary):",
+          JSON.stringify(brief, null, 2),
+          selectedAngle
+            ? `\nSELECTED ANGLE & OUTLINE:\n${JSON.stringify(selectedAngle, null, 2)}`
+            : "",
+          variationLine,
+          "",
+          "STYLE PROFILE:",
+          styleContext,
+          "",
+          "EXEMPLARS:",
+          formatExemplarsForPrompt(exemplars),
+          lengthInstruction,
+          retryFeedback && retryFeedback.length > 0
+            ? `\nPREVIOUS BLIND-LINEUP CAUGHT REASONS (FIX THESE TELLS):\n- ${retryFeedback.join("\n- ")}`
+            : "",
+          extraBlock ? `\n${extraBlock}` : "",
+        ]
+  )
     .filter(Boolean)
     .join("\n");
 
@@ -642,6 +688,7 @@ export async function runEditorialCritic(params: {
   channelSpec: ChannelSpec;
   lang: Lang;
   compiled?: CompiledArtifact;
+  shortPost?: ShortPostPromptContext;
 }): Promise<{
   issues: string[];
   flaggedSpans: Array<{ quote: string; issue: string; instruction?: string }>;
@@ -652,11 +699,21 @@ export async function runEditorialCritic(params: {
 }> {
   const track = getPromptTrack(params.lang);
   const regCtx = resolveRegisterContext(params.profile, params.channelSpec.channel);
-  const system = track.buildCriticSystem({
+  const isShortPostXEn =
+    params.channelSpec.channel === "x" && params.lang === "en" && regCtx.register !== "formal_doc";
+  const styleContext = buildStylePromptContext(
+    params.profile,
+    params.channelSpec.channel,
+    undefined,
+    params.lang,
+  );
+  const baseSystem = track.buildCriticSystem({
     channelSpec: params.channelSpec,
     compiled: params.compiled,
     ...regCtx,
+    shortPostKind: params.shortPost?.kind,
   });
+  const system = isShortPostXEn ? `${baseSystem}\n\nSTYLE GUIDE:\n${styleContext}` : baseSystem;
 
   const draftParas = params.draftText
     .split(/\n{2,}/)
@@ -677,17 +734,34 @@ export async function runEditorialCritic(params: {
         })
       : "";
 
-  const prompt = [
-    "MASTER BRIEF:",
-    JSON.stringify(params.brief, null, 2),
-    "",
-    "STYLE GUIDE:",
-    buildStylePromptContext(params.profile, params.channelSpec.channel, undefined, params.lang),
-    paraMismatchAlert,
-    "",
-    "DRAFT TO AUDIT:",
-    params.draftText,
-  ]
+  const extraBlock = params.shortPost
+    ? formatShortPostExtraPrompt(params.shortPost).replace(/^\n+/, "")
+    : "";
+
+  const prompt = (
+    isShortPostXEn
+      ? [
+          "MASTER BRIEF:",
+          JSON.stringify(params.brief, null, 2),
+          paraMismatchAlert,
+          extraBlock ? `\n${extraBlock}` : "",
+          "",
+          "DRAFT TO AUDIT:",
+          params.draftText,
+        ]
+      : [
+          "MASTER BRIEF:",
+          JSON.stringify(params.brief, null, 2),
+          "",
+          "STYLE GUIDE:",
+          styleContext,
+          paraMismatchAlert,
+          extraBlock ? `\n${extraBlock}` : "",
+          "",
+          "DRAFT TO AUDIT:",
+          params.draftText,
+        ]
+  )
     .filter(Boolean)
     .join("\n");
 
@@ -719,23 +793,24 @@ export async function runSpanRewriter(params: {
   channelSpec: ChannelSpec;
   lang: Lang;
   compiled?: CompiledArtifact;
+  shortPost?: ShortPostPromptContext;
 }): Promise<{ rawText: string; usage: TokenUsage }> {
-  const system =
-    params.lang === "zh"
-      ? [
-          "你是 Writer agent（局部定向修订）。",
-          "只修改 Critic 标出的问题片段（flaggedSpans / issues），未标出的句子与段落原样保留。",
-          "严禁编造 MASTER BRIEF 之外的新事实或数字，必须原样保留所有 [[MASK_xxx]] 占位符。",
-          `目标渠道：${params.channelSpec.channel}。${params.channelSpec.systemNotes}`,
-          '返回 JSON：{ "rawText": string }。',
-        ].join("\n")
-      : [
-          "You are the Writer agent performing a targeted span-only revision.",
-          "Revise ONLY the flagged spans / issues identified by the cross-family Critic; keep all unflagged sentences verbatim.",
-          "Never invent facts outside MASTER BRIEF and preserve all [[MASK_xxx]] placeholders verbatim.",
-          `Target channel: ${params.channelSpec.channel}. ${params.channelSpec.systemNotes}`,
-          'Return JSON: { "rawText": string }.',
-        ].join("\n");
+  const track = getPromptTrack(params.lang);
+  const regCtx = resolveRegisterContext(params.profile, params.channelSpec.channel);
+  const isShortPostXEn =
+    params.channelSpec.channel === "x" && params.lang === "en" && regCtx.register !== "formal_doc";
+  const styleContext = buildStylePromptContext(
+    params.profile,
+    params.channelSpec.channel,
+    params.compiled,
+    params.lang,
+  );
+  const baseSystem = track.buildSpanRewriterSystem({
+    channelSpec: params.channelSpec,
+    ...regCtx,
+    shortPostKind: params.shortPost?.kind,
+  });
+  const system = isShortPostXEn ? `${baseSystem}\n\nSTYLE GUIDE:\n${styleContext}` : baseSystem;
 
   const spanText =
     params.flaggedSpans && params.flaggedSpans.length > 0
@@ -747,22 +822,46 @@ export async function runSpanRewriter(params: {
           .join("\n")
       : "(No exact span quotes provided; revise only the sentences responsible for the listed issues.)";
 
-  const prompt = [
-    "MASTER BRIEF:",
-    JSON.stringify(params.brief, null, 2),
-    "",
-    "STYLE GUIDE:",
-    buildStylePromptContext(params.profile, params.channelSpec.channel, params.compiled, params.lang),
-    "",
-    "CRITIC ISSUES:",
-    params.issues.map((iss) => `- ${iss}`).join("\n"),
-    "",
-    "FLAGGED SPANS (REVISE ONLY THESE):",
-    spanText,
-    "",
-    "CURRENT DRAFT:",
-    params.draftText,
-  ].join("\n");
+  const extraBlock = params.shortPost
+    ? formatShortPostExtraPrompt(params.shortPost).replace(/^\n+/, "")
+    : "";
+
+  const prompt = (
+    isShortPostXEn
+      ? [
+          "MASTER BRIEF:",
+          JSON.stringify(params.brief, null, 2),
+          extraBlock ? `\n${extraBlock}` : "",
+          "",
+          "CRITIC ISSUES:",
+          params.issues.map((iss) => `- ${iss}`).join("\n"),
+          "",
+          "FLAGGED SPANS (REVISE ONLY THESE):",
+          spanText,
+          "",
+          "CURRENT DRAFT:",
+          params.draftText,
+        ]
+      : [
+          "MASTER BRIEF:",
+          JSON.stringify(params.brief, null, 2),
+          "",
+          "STYLE GUIDE:",
+          styleContext,
+          extraBlock ? `\n${extraBlock}` : "",
+          "",
+          "CRITIC ISSUES:",
+          params.issues.map((iss) => `- ${iss}`).join("\n"),
+          "",
+          "FLAGGED SPANS (REVISE ONLY THESE):",
+          spanText,
+          "",
+          "CURRENT DRAFT:",
+          params.draftText,
+        ]
+  )
+    .filter(Boolean)
+    .join("\n");
 
   const res = await params.llm.generateObject({
     role: "writer",
@@ -786,6 +885,7 @@ export async function runCriticRevisionLoop(params: {
   compiledCritic?: CompiledArtifact;
   maxRevisions?: number;
   preserveMasksFrom?: string;
+  shortPost?: ShortPostPromptContext;
 }): Promise<{
   text: string;
   status: "PASS" | "REVISED" | "SKIP";
@@ -806,6 +906,7 @@ export async function runCriticRevisionLoop(params: {
     channelSpec: params.channelSpec,
     lang: params.lang,
     compiled: params.compiledCritic,
+    shortPost: params.shortPost,
   });
   totalUsage = addTokenUsage(totalUsage, critic.usage);
 
@@ -838,6 +939,7 @@ export async function runCriticRevisionLoop(params: {
       channelSpec: params.channelSpec,
       lang: params.lang,
       compiled: params.compiledWriter,
+      shortPost: params.shortPost,
     });
     totalUsage = addTokenUsage(totalUsage, revised.usage);
 
@@ -854,6 +956,7 @@ export async function runCriticRevisionLoop(params: {
       channelSpec: params.channelSpec,
       lang: params.lang,
       compiled: params.compiledCritic,
+      shortPost: params.shortPost,
     });
     totalUsage = addTokenUsage(totalUsage, critic.usage);
 
@@ -1024,7 +1127,10 @@ export class RealTalkEngine {
     return new SqliteRetrievalService(this.store, { llm: this.llm, config: this.config });
   }
 
-  async synthesizeProfile(styleId: string, options?: SynthesizeStyleOptions): Promise<StyleProfile> {
+  async synthesizeProfile(
+    styleId: string,
+    options?: SynthesizeStyleOptions,
+  ): Promise<StyleProfile> {
     return synthesizeStyleProfile(this.store, this.llm, styleId, options);
   }
 
@@ -1102,8 +1208,7 @@ export class RealTalkEngine {
     });
 
     const masked = maskProtectedZones(req.text, this.config.corpus?.footerPatterns);
-    const isFormalDoc =
-      profile.register === "formal_doc" || req.channel === "doc";
+    const isFormalDoc = profile.register === "formal_doc" || req.channel === "doc";
     const rewriteBrief: MasterBrief = {
       thesis:
         lang === "zh"
@@ -1146,9 +1251,7 @@ export class RealTalkEngine {
       addedHallucinations: [],
     };
     const extraWarnings: string[] = [...crossCheck.warnings];
-    let lastCriticLoop:
-      | Awaited<ReturnType<typeof runCriticRevisionLoop>>
-      | undefined;
+    let lastCriticLoop: Awaited<ReturnType<typeof runCriticRevisionLoop>> | undefined;
 
     for (let attempt = 1; attempt <= 2; attempt++) {
       onProgress?.(`Rewriting in ${profile.author.name}'s voice (attempt ${attempt})...`);
@@ -1395,6 +1498,9 @@ export class RealTalkEngine {
       numDrafts: req.numDrafts ?? 1,
       selectedAngle,
       onProgress,
+      postKind: req.postKind ?? (req.quotedPost ? "quote" : undefined),
+      quotedPost: req.quotedPost,
+      sourcePrompt: expandedPrompt,
     });
 
     this.store.updateSession(session.id, { state: "Complete" });
@@ -1504,6 +1610,9 @@ export class RealTalkEngine {
       numDrafts: origReq.numDrafts ?? 1,
       selectedAngle,
       onProgress,
+      postKind: origReq.postKind ?? (origReq.quotedPost ? "quote" : undefined),
+      quotedPost: origReq.quotedPost,
+      sourcePrompt: origReq.prompt,
     });
 
     this.store.updateSession(session.id, { state: "Complete" });
@@ -1657,6 +1766,9 @@ export class RealTalkEngine {
     selectedAngle?: AngleOption;
     onProgress?: ProgressCallback;
     excludeDocumentIds?: string[];
+    postKind?: ShortPostKind;
+    quotedPost?: string;
+    sourcePrompt?: string;
   }): Promise<DraftOutput[]> {
     const retrieval = this.createRetrieval();
     const exemplarLimit = getExemplarCountForConfidence(params.profile.provenance.confidence);
@@ -1685,17 +1797,27 @@ export class RealTalkEngine {
 
     this.store.updateSession(params.sessionId, { state: "Drafting" });
 
-    const tasks: Array<{ channel: Channel; variantIndex: number }> = [];
+    const isShortPostEn = (channel: Channel, lang: Lang): boolean =>
+      channel === "x" &&
+      lang === "en" &&
+      resolveRegisterContext(params.profile, channel).register !== "formal_doc";
+
+    const tasks: Array<{ channel: Channel; variantIndex: number; shortPostBatch: boolean }> = [];
     for (const channel of params.channels) {
+      const lang = resolvePrimaryLang(params.profile, channel, params.brief.thesis);
+      if (isShortPostEn(channel, lang)) {
+        tasks.push({ channel, variantIndex: 1, shortPostBatch: true });
+        continue;
+      }
       for (let v = 1; v <= params.numDrafts; v++) {
-        tasks.push({ channel, variantIndex: v });
+        tasks.push({ channel, variantIndex: v, shortPostBatch: false });
       }
     }
 
-    return runBoundedConcurrency(
+    const batches = await runBoundedConcurrency(
       tasks,
       this.config.limits.channelConcurrency,
-      async ({ channel, variantIndex }) => {
+      async ({ channel, variantIndex, shortPostBatch }) => {
         const lang = resolvePrimaryLang(params.profile, channel, params.brief.thesis);
         const channelSpec = getChannelSpec(channel);
         const targetLengthRange = resolveTargetLengthRange({
@@ -1720,6 +1842,180 @@ export class RealTalkEngine {
         });
 
         const maxAttempts = params.verify ? this.config.limits.maxRewriteAttempts : 1;
+
+        if (shortPostBatch) {
+          const postKind: ShortPostKind =
+            params.postKind ?? (params.quotedPost ? "quote" : "original");
+          const sourceText = params.sourcePrompt ?? params.brief.thesis;
+          const maxWordsOverride =
+            postKind === "original"
+              ? undefined
+              : countShortPostWords(sourceText) >= 8
+                ? undefined
+                : (targetLengthRange?.max ?? 45);
+          let retryFeedback: string[] | undefined;
+          let bestOutputs:
+            | Array<{
+                attempt: number;
+                formatted: FormattedChannelDraft;
+                report: Awaited<ReturnType<typeof evaluateDraftQuality>>;
+                usage: TokenUsage;
+              }>
+            | undefined;
+
+          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            params.onProgress?.(
+              `[${channel}] Running v6.1 ${postKind} short-post pipeline (attempt ${attempt}/${maxAttempts})...`,
+            );
+            const pipeline = await executeShortPostVariantsPipeline({
+              store: this.store,
+              styleId: params.styleId,
+              kind: postKind,
+              brief: params.brief,
+              exemplars,
+              sourceText,
+              contextText: params.quotedPost,
+              maxWordsOverride,
+              maxVariants: Math.max(3, params.numDrafts),
+              deps: {
+                runWriterStep: ({ variantIndex: vIdx, shortPost }) =>
+                  runWriter({
+                    llm: this.llm,
+                    input: {
+                      brief: params.brief,
+                      profile: params.profile,
+                      exemplars,
+                      channelSpec,
+                      selectedAngle: params.selectedAngle,
+                      retryFeedback,
+                      variantIndex: vIdx,
+                      targetLengthRange,
+                      shortPost,
+                    },
+                    lang,
+                    compiled: compiledWriter,
+                  }),
+                runCriticStep: ({ draftText, shortPost }) =>
+                  runCriticRevisionLoop({
+                    llm: this.llm,
+                    draftText,
+                    brief: params.brief,
+                    profile: params.profile,
+                    channelSpec,
+                    lang,
+                    compiledWriter,
+                    compiledCritic,
+                    maxRevisions: this.config.limits.maxCriticRevisions,
+                    shortPost,
+                  }),
+                runSpanRewriteStep: ({ draftText, issues, flaggedSpans, shortPost }) =>
+                  runSpanRewriter({
+                    llm: this.llm,
+                    draftText,
+                    issues,
+                    flaggedSpans,
+                    brief: params.brief,
+                    profile: params.profile,
+                    channelSpec,
+                    lang,
+                    compiled: compiledWriter,
+                    shortPost,
+                  }),
+              },
+            });
+
+            const selectedVariants = pipeline.ranked.slice(0, params.numDrafts);
+            const evaluated = await Promise.all(
+              selectedVariants.map(async (item, idx) => {
+                const formatted = formatForChannel({
+                  channel,
+                  rawText: item.text,
+                  titleOptions: item.titleOptions,
+                  subtitleOrDigest: item.subtitleOrDigest,
+                  profile: params.profile,
+                });
+                const report = await evaluateDraftQuality({
+                  store: this.store,
+                  llm: this.llm,
+                  config: this.config,
+                  styleId: params.styleId,
+                  draftText: formatted.rawText,
+                  channel,
+                  lang,
+                  profile: params.profile,
+                  excludeContextText: briefContextText,
+                  excludeDocumentIds: params.excludeDocumentIds,
+                  runLineup: params.verify && idx === 0,
+                  runRubric: params.verify && idx === 0,
+                  shuffles: params.verify && idx === 0 ? 1 : undefined,
+                });
+                report.criticSameFamily = roles.criticSameFamily;
+                report.criticStatus = item.criticStatus;
+                report.criticRounds = item.criticRounds;
+                report.criticRemainingIssues = item.remainingIssues;
+                report.rolesUsed = {
+                  writer: {
+                    provider: roles.writer.provider,
+                    model: roles.writer.model,
+                    family: roles.writer.resolvedFamily,
+                  },
+                  critic: {
+                    provider: roles.critic.provider,
+                    model: roles.critic.model,
+                    family: roles.critic.resolvedFamily,
+                  },
+                  judge: {
+                    provider: roles.judge.provider,
+                    model: roles.judge.model,
+                    family: roles.judge.resolvedFamily,
+                  },
+                };
+                if (item.criticStatus === "SKIP") {
+                  report.warnings.push(
+                    `Critic revision cap (${item.criticRounds}) reached; status=SKIP with remaining issues: ${item.remainingIssues.join("; ")}`,
+                  );
+                }
+                for (const viol of item.violations) {
+                  report.warnings.push(`Short-post check (${viol.rule}): ${viol.issue}`);
+                }
+                report.warnings.push(...crossCheck.warnings, ...formatted.warnings);
+                return {
+                  attempt: idx === 0 ? attempt : idx + 1,
+                  formatted,
+                  report,
+                  usage: idx === 0 ? pipeline.totalUsage : { input: 0, output: 0 },
+                };
+              }),
+            );
+
+            const primary = evaluated[0]!;
+            const score = primary.report.lineup?.foolScore ?? 1;
+            const prevBestScore = bestOutputs?.[0]?.report.lineup?.foolScore ?? -1;
+            if (!bestOutputs || score > prevBestScore) {
+              bestOutputs = evaluated;
+            }
+            if (!params.verify || !primary.report.lineup) break;
+            if (primary.report.lineup.foolScore >= this.config.eval.passThreshold) break;
+            retryFeedback = [
+              ...primary.report.lineup.caughtReasons,
+              ...(selectedVariants[0]?.remainingIssues ?? []),
+            ];
+          }
+
+          return bestOutputs!.map((winner) =>
+            this.store.saveDraft({
+              styleId: params.styleId,
+              sessionId: params.sessionId,
+              kind: "generate",
+              channel,
+              attempt: winner.attempt,
+              formatted: winner.formatted,
+              report: winner.report,
+              tokenUsage: winner.usage,
+            }),
+          );
+        }
+
         let retryFeedback: string[] | undefined;
         let bestCandidate:
           | {
@@ -1830,7 +2126,11 @@ export class RealTalkEngine {
               `Critic revision cap (${criticLoop.rounds}) reached; status=SKIP with remaining issues: ${criticLoop.remainingIssues.join("; ")}`,
             );
           }
-          report.warnings.push(...crossCheck.warnings, ...topEdited.warnings, ...formatted.warnings);
+          report.warnings.push(
+            ...crossCheck.warnings,
+            ...topEdited.warnings,
+            ...formatted.warnings,
+          );
 
           const score = report.lineup?.foolScore ?? 1;
           const prevBestScore = bestCandidate?.report.lineup?.foolScore ?? -1;
@@ -1840,25 +2140,26 @@ export class RealTalkEngine {
 
           if (!params.verify || !report.lineup) break;
           if (report.lineup.foolScore >= this.config.eval.passThreshold) break;
-          retryFeedback = [
-            ...report.lineup.caughtReasons,
-            ...(criticLoop.remainingIssues ?? []),
-          ];
+          retryFeedback = [...report.lineup.caughtReasons, ...(criticLoop.remainingIssues ?? [])];
         }
 
         const winner = bestCandidate!;
-        return this.store.saveDraft({
-          styleId: params.styleId,
-          sessionId: params.sessionId,
-          kind: "generate",
-          channel,
-          attempt: variantIndex > 1 ? variantIndex : winner.attempt,
-          formatted: winner.formatted,
-          report: winner.report,
-          tokenUsage: winner.usage,
-        });
+        return [
+          this.store.saveDraft({
+            styleId: params.styleId,
+            sessionId: params.sessionId,
+            kind: "generate",
+            channel,
+            attempt: variantIndex > 1 ? variantIndex : winner.attempt,
+            formatted: winner.formatted,
+            report: winner.report,
+            tokenUsage: winner.usage,
+          }),
+        ];
       },
     );
+
+    return batches.flat();
   }
 
   async buildEvalDataset(styleId: string, maxItems?: number) {
@@ -2130,6 +2431,87 @@ export class RealTalkEngine {
             maxTokenBudget: 2400,
             targetLength: targetLengthRange?.target,
           });
+          if (item.lang === "en" && profile.register !== "formal_doc") {
+            const pipeline = await executeShortPostVariantsPipeline({
+              store: evalStore,
+              styleId: targetStyleId!,
+              kind: item.sourcePost ? "quote" : "original",
+              brief,
+              exemplars,
+              sourceText: item.spark,
+              contextText: item.sourcePost,
+              excludeTexts: [item.humanText],
+              maxWordsOverride: targetLengthRange?.max ?? 45,
+              maxVariants: 3,
+              deps: {
+                runWriterStep: ({ variantIndex: vIdx, shortPost }) =>
+                  runWriter({
+                    llm: this.llm,
+                    input: {
+                      brief,
+                      profile,
+                      exemplars,
+                      channelSpec,
+                      retryFeedback,
+                      variantIndex: vIdx,
+                      targetLengthRange,
+                      shortPost,
+                    },
+                    lang: item.lang,
+                    compiled: compiledWriter,
+                  }),
+                runCriticStep: ({ draftText, shortPost }) =>
+                  runCriticRevisionLoop({
+                    llm: this.llm,
+                    draftText,
+                    brief,
+                    profile,
+                    channelSpec,
+                    lang: item.lang,
+                    compiledWriter,
+                    compiledCritic,
+                    maxRevisions: this.config.limits.maxCriticRevisions,
+                    shortPost,
+                  }),
+                runSpanRewriteStep: ({ draftText, issues, flaggedSpans, shortPost }) =>
+                  runSpanRewriter({
+                    llm: this.llm,
+                    draftText,
+                    issues,
+                    flaggedSpans,
+                    brief,
+                    profile,
+                    channelSpec,
+                    lang: item.lang,
+                    compiled: compiledWriter,
+                    shortPost,
+                  }),
+              },
+            });
+            const winner = pipeline.winner;
+            const formatted = formatForChannel({
+              channel: "x",
+              rawText: winner.text,
+              profile,
+            });
+            const report = await evaluateDraftQuality({
+              store: evalStore,
+              config: this.config,
+              styleId: targetStyleId!,
+              draftText: formatted.rawText,
+              channel: "x",
+              lang: item.lang,
+              profile,
+              excludeContextText: item.spark,
+              excludeDocumentIds: [item.id],
+              runLineup: false,
+            });
+            report.criticSameFamily = roles.criticSameFamily;
+            report.criticStatus = winner.criticStatus;
+            report.criticRounds = winner.criticRounds;
+            report.criticRemainingIssues = winner.remainingIssues;
+            return { text: formatted.rawText, report };
+          }
           const drafted = await runWriter({
             llm: this.llm,
             input: {
@@ -2209,13 +2591,22 @@ export class RealTalkEngine {
     const lang = detectLang(req.sourcePost, resolvePrimaryLang(profile, "x", req.sourcePost));
     const channelSpec = getChannelSpec("x");
     const roles = resolveEffectiveRoles(this.config);
-    const compiledWriter = this.store.getCompiledArtifact(req.styleId, "writer", roles.writer.model);
-    const compiledCritic = this.store.getCompiledArtifact(req.styleId, "critic", roles.critic.model);
+    const compiledWriter = this.store.getCompiledArtifact(
+      req.styleId,
+      "writer",
+      roles.writer.model,
+    );
+    const compiledCritic = this.store.getCompiledArtifact(
+      req.styleId,
+      "critic",
+      roles.critic.model,
+    );
     const retrieval = this.createRetrieval();
     const exemplarLimit = getExemplarCountForConfidence(profile.provenance.confidence);
 
     const brief: MasterBrief = {
-      thesis: req.angleHint ?? `Concise builder reply reacting to ${req.sourceAuthor ?? "source post"}`,
+      thesis:
+        req.angleHint ?? `Concise builder reply reacting to ${req.sourceAuthor ?? "source post"}`,
       targetAudience: "X builders and engineers",
       keyEvidence: [req.sourcePost, ...(req.watchContext ? [req.watchContext] : [])],
       stance: req.angleHint ?? "Grounded practitioner response adding one concrete observation",
@@ -2242,6 +2633,138 @@ export class RealTalkEngine {
       maxTokenBudget: 2000,
       targetLength: replyLengthRange.target,
     });
+
+    if (lang === "en" && resolveRegisterContext(profile, "x").register !== "formal_doc") {
+      const sourceText =
+        [req.angleHint, req.watchContext].filter(Boolean).join(" ").trim() || brief.thesis;
+      const pipeline = await executeShortPostVariantsPipeline({
+        store: this.store,
+        styleId: req.styleId,
+        kind: "reply",
+        brief,
+        exemplars,
+        sourceText,
+        contextText: req.sourcePost,
+        maxWordsOverride: replyLengthRange.max,
+        maxVariants: 3,
+        deps: {
+          runWriterStep: ({ variantIndex: vIdx, shortPost }) =>
+            runWriter({
+              llm: this.llm,
+              input: {
+                brief,
+                profile,
+                exemplars,
+                channelSpec,
+                variantIndex: vIdx,
+                targetLengthRange: replyLengthRange,
+                shortPost,
+              },
+              lang,
+              compiled: compiledWriter,
+            }),
+          runCriticStep: ({ draftText, shortPost }) =>
+            runCriticRevisionLoop({
+              llm: this.llm,
+              draftText,
+              brief,
+              profile,
+              channelSpec,
+              lang,
+              compiledWriter,
+              compiledCritic,
+              maxRevisions: this.config.limits.maxCriticRevisions,
+              shortPost,
+            }),
+          runSpanRewriteStep: ({ draftText, issues, flaggedSpans, shortPost }) =>
+            runSpanRewriter({
+              llm: this.llm,
+              draftText,
+              issues,
+              flaggedSpans,
+              brief,
+              profile,
+              channelSpec,
+              lang,
+              compiled: compiledWriter,
+              shortPost,
+            }),
+        },
+      });
+
+      const winner = pipeline.winner;
+      const formatted = formatForChannel({
+        channel: "x",
+        rawText: winner.text,
+        profile,
+      });
+      const report = await evaluateDraftQuality({
+        store: this.store,
+        llm: this.llm,
+        config: this.config,
+        styleId: req.styleId,
+        draftText: formatted.rawText,
+        channel: "x",
+        lang,
+        profile,
+        excludeContextText: req.sourcePost,
+        runLineup: Boolean(req.verify),
+        runRubric: Boolean(req.verify),
+        shuffles: req.verify ? 1 : undefined,
+      });
+      report.criticSameFamily = roles.criticSameFamily;
+      report.criticStatus = winner.criticStatus;
+      report.criticRounds = winner.criticRounds;
+      report.criticRemainingIssues = winner.remainingIssues;
+      report.rolesUsed = {
+        writer: {
+          provider: roles.writer.provider,
+          model: roles.writer.model,
+          family: roles.writer.resolvedFamily,
+        },
+        critic: {
+          provider: roles.critic.provider,
+          model: roles.critic.model,
+          family: roles.critic.resolvedFamily,
+        },
+        judge: {
+          provider: roles.judge.provider,
+          model: roles.judge.model,
+          family: roles.judge.resolvedFamily,
+        },
+      };
+      report.warnings.push(...crossCheck.warnings, ...formatted.warnings);
+      for (const viol of winner.violations) {
+        report.warnings.push(`Short-post check (${viol.rule}): ${viol.issue}`);
+      }
+      if (winner.criticStatus === "SKIP") {
+        report.warnings.push(
+          `Critic revision cap (${winner.criticRounds}) reached; status=SKIP with remaining issues: ${winner.remainingIssues.join("; ")}`,
+        );
+      }
+      const saved = this.store.saveDraft({
+        styleId: req.styleId,
+        kind: "generate",
+        channel: "x",
+        attempt: winner.criticRounds + 1,
+        formatted,
+        report,
+        tokenUsage: pipeline.totalUsage,
+      });
+      const units = measureTextUnits(formatted.rawText);
+      return {
+        status: winner.criticStatus === "SKIP" ? "skipped" : "pending_approval",
+        approvalRequired: true,
+        autoPosted: false,
+        draftId: saved.id,
+        replyText: formatted.rawText,
+        wordCount: units.latinWords,
+        criticStatus: winner.criticStatus,
+        criticRounds: winner.criticRounds,
+        remainingIssues: winner.remainingIssues,
+        report,
+      };
+    }
 
     const drafted = await runWriter({
       llm: this.llm,
@@ -2326,7 +2849,10 @@ export class RealTalkEngine {
       );
     }
 
-    const totalUsage = addTokenUsage(addTokenUsage(drafted.usage, criticLoop.usage), topEdited.usage);
+    const totalUsage = addTokenUsage(
+      addTokenUsage(drafted.usage, criticLoop.usage),
+      topEdited.usage,
+    );
     const saved = this.store.saveDraft({
       styleId: req.styleId,
       kind: "generate",

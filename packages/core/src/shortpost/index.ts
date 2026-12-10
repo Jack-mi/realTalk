@@ -327,9 +327,9 @@ export function computeSurfaceAllowances(
     delete base.lowercase_start_preferred;
     base.rule =
       ">=2 of 4 exemplars use it => allowed (emoji max 2, exclamation max 1, hashtag max 1); else 0";
-  } else if (kind === "quote") {
+  } else {
     base.multi_paragraph_allowed = isMultiParagraph(sourceText);
-    base.rule += " | quote: multi_paragraph_allowed = source has >=2 paragraphs";
+    base.rule += ` | ${kind}: multi_paragraph_allowed = source has >=2 paragraphs`;
   }
 
   return base;

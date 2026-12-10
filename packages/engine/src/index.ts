@@ -7,4 +7,5 @@ export * from "./llm/index.js";
 export * from "./profile/index.js";
 export * from "./prompts/index.js";
 export * from "./retrieval/index.js";
+export * from "./shortpost/index.js";
 export * from "./store/index.js";

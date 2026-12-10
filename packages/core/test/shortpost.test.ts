@@ -57,6 +57,7 @@ describe("shortpost v6.1 deterministic checks", () => {
     expect(replyAllow.exclamation_max).toBe(1);
     expect(replyAllow.hashtags_max).toBe(1);
     expect(replyAllow.period_end_allowed).toBe(true);
+    expect(replyAllow.multi_paragraph_allowed).toBe(false);
 
     const quoteAllowSingle = computeSurfaceAllowances(
       [{ text: "a\n\nb" }, { text: "c\n\nd" }, { text: "e" }, { text: "f" }],
