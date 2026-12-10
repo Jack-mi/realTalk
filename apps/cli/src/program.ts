@@ -1,9 +1,10 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   type AttachmentInput,
   type Channel,
   ChannelSchema,
+  type CorpusCleanMode,
   checkConfigHealth,
   GenerateRequestSchema,
   HumanizeRequestSchema,
@@ -14,12 +15,12 @@ import {
   type LlmClient,
   loadConfig,
   PersonalizeRequestSchema,
-  type CorpusCleanMode,
   type RealTalkConfig,
   RealTalkError,
   RefineRequestSchema,
   type SampleSource,
   SessionRespondRequestSchema,
+  type ShortPostFixture,
 } from "@realtalk/core";
 import {
   evaluateDraftQuality,
@@ -29,6 +30,7 @@ import {
   indexStyleEmbeddings,
   ingestSamples,
   mineAntiSlopRules,
+  MockLlmClient,
   RealTalkEngine,
   RealTalkStore,
   recleanStyleCorpus,
@@ -170,6 +172,8 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           `Status: ${health.ok ? "OK" : "ERROR"}`,
           `Data dir: ${health.dataDir}`,
           `Writer: ${health.roles.writer.provider}/${health.roles.writer.model} (${health.roles.writer.resolvedFamily})`,
+          `Critic: ${health.roles.critic.provider}/${health.roles.critic.model} (${health.roles.critic.resolvedFamily}) [cross-family: ${health.criticCrossFamily}]`,
+          `Fast: ${health.roles.fast.provider}/${health.roles.fast.model} (${health.roles.fast.resolvedFamily})`,
           `Judge: ${health.roles.judge.provider}/${health.roles.judge.model} (${health.roles.judge.resolvedFamily}) [cross-family: ${health.judgeCrossFamily}]`,
           health.roles.judgeSecondary
             ? `Secondary Judge: ${health.roles.judgeSecondary.provider}/${health.roles.judgeSecondary.model} (${health.roles.judgeSecondary.resolvedFamily})`
@@ -302,6 +306,9 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .option("-c, --channel <channel>", "Channel tag (x, newsletter, xiaohongshu, wechat, doc)")
     .option("--clean-mode <mode>", "Cleaning mode (standard, strict, off)")
     .option("--llm-clean", "Use fast LLM classifier on shortlisted promo/quote/news paragraphs", false)
+    .option("--min-chars <n>", "Skip samples shorter than N characters (e.g. 100 for X)", (v) =>
+      Number.parseInt(v, 10),
+    )
     .option("--dry-run", "Preview ingestion & cleaning stats without writing to SQLite", false)
     .action(
       async (
@@ -315,6 +322,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
           channel?: string;
           cleanMode?: string;
           llmClean?: boolean;
+          minChars?: number;
           dryRun?: boolean;
         },
       ) => {
@@ -346,6 +354,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
             },
             llmClean: Boolean(opts.llmClean),
             llm: opts.llmClean ? llm : undefined,
+            minChars: opts.minChars,
             dryRun: Boolean(opts.dryRun),
           });
           const s = report.cleaningSummary;
@@ -909,7 +918,7 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
             report,
             [
               `Stylometric distance: ${report.stylometricDistance.toFixed(3)}`,
-              `Slop hits: ${report.slopHits.length}`,
+              `Slop hits: ${report.slopHits.length}${report.slopScore !== undefined ? ` (slopScore: ${report.slopScore.toFixed(1)}/100)` : ""}`,
               `Verbatim flagged: ${report.verbatim.flagged} (max=${report.verbatim.maxNgram}/${report.verbatim.threshold})`,
               report.lineup
                 ? `Blind Lineup foolScore: ${report.lineup.foolScore.toFixed(3)} (distractors=${report.lineup.nDistractors}, shuffles=${report.lineup.shuffles})`
@@ -1047,6 +1056,261 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
         );
       });
     });
+
+  evalCmd
+    .command("short-post")
+    .description("Run the committed short-post humanization benchmark suite (M2)")
+    .option("--fixture <path>", "Path to short-post fixture JSON")
+    .option("-s, --style <styleId>", "Evaluate an existing stored style against the fixture")
+    .option("--baseline", "Compare against raw zero-shot short-post baseline", false)
+    .option("--rubric", "Score each draft with 6-dimension Rubric", false)
+    .option("--seed <n>", "Fixed PRNG seed for Blind Lineup shuffles", (v) => Number.parseInt(v, 10), 42)
+    .option("--max <n>", "Max eval items to run", (v) => Number.parseInt(v, 10))
+    .option("--min-fool <n>", "Fail if realTalkAvgFoolScore drops below threshold", (v) =>
+      Number.parseFloat(v),
+    )
+    .option("--max-slop <n>", "Fail if avgSlopPer1k exceeds threshold", (v) =>
+      Number.parseFloat(v),
+    )
+    .option("--max-slop-score <n>", "Fail if avgSlopScore exceeds threshold", (v) =>
+      Number.parseFloat(v),
+    )
+    .option("--allow-same-family", "Allow running even if critic/judge shares model family", false)
+    .option("--mock", "Use deterministic offline MockLlmClient for CI fixture regression checks", false)
+    .action(
+      async (opts: {
+        fixture?: string;
+        style?: string;
+        baseline?: boolean;
+        rubric?: boolean;
+        seed: number;
+        max?: number;
+        minFool?: number;
+        maxSlop?: number;
+        maxSlopScore?: number;
+        allowSameFamily?: boolean;
+        mock?: boolean;
+      }) => {
+        if (opts.mock) {
+          const globalOpts = program.opts<{ dataDir?: string; json?: boolean }>();
+          const jsonMode = Boolean(globalOpts.json);
+          const baseDir = deps.cwd ?? process.cwd();
+          const fixturePath = resolve(
+            baseDir,
+            opts.fixture ?? "evals/short-post/ci-fixture.json",
+          );
+          if (!existsSync(fixturePath)) {
+            throw new RealTalkError("VALIDATION_ERROR", `Short-post fixture not found: ${fixturePath}`);
+          }
+          const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as ShortPostFixture;
+          const mockConfig = loadConfig({
+            cwd: deps.cwd,
+            env: { GEMINI_API_KEY: "ci-mock", OPENAI_API_KEY: "ci-mock" },
+            cliOverrides: {
+              dataDir: globalOpts.dataDir ?? "~/.realtalk",
+              roles: {
+                writer: { provider: "mock", model: "gemini-4-neon" },
+                critic: { provider: "mock", model: "gpt-6.1-sol" },
+                judge: { provider: "mock", model: "kimi-k3.1-pro" },
+              },
+            },
+          });
+          const mockLlm = new MockLlmClient({
+            roleFamilies: {
+              writer: { model: "gemini-4-neon", family: "google" },
+              critic: { model: "gpt-6.1-sol", family: "openai" },
+              judge: { model: "kimi-k3.1-pro", family: "moonshot" },
+            },
+            responder: ({ kind, system }) => {
+              if (kind === "object" && system.includes("computational stylistician")) {
+                return {
+                  voice: {
+                    formal_casual: 7,
+                    technical_accessible: 5,
+                    serious_playful: 5,
+                    concise_elaborate: 3,
+                    reserved_expressive: 6,
+                  },
+                  lexicon: { signature: [], preferred: ["ms", "float32"], avoid: [] },
+                  templates: { hooks: [], transitions: [], closers: [], argumentMoves: [] },
+                  styleGuideMarkdown: "# CI Short Builder Style",
+                };
+              }
+              if (kind === "object" && system.includes("Writer agent")) {
+                return {
+                  rawText:
+                    "Swapped HNSW for a plain float32 scan on 14k chunks and latency dropped from 42ms to 3ms.",
+                };
+              }
+              if (kind === "object" && system.includes("EditorialCritic")) {
+                return {
+                  issues: [],
+                  revisedDraft:
+                    "Swapped HNSW for a plain float32 scan on 14k chunks and latency dropped from 42ms to 3ms.",
+                };
+              }
+              if (kind === "object" && system.includes("forensic literary critic")) {
+                return { pickedIndex: 99, reason: "indistinguishable builder voice" };
+              }
+              if (kind === "object" && system.includes("rubric evaluator")) {
+                return {
+                  voiceAuthenticity: 4.5,
+                  argumentDepth: 4.5,
+                  antiSlopCleanliness: 5.0,
+                  channelFit: 4.5,
+                  concreteSpecificity: 4.5,
+                  openingHook: 4.0,
+                  dimensionNotes: {},
+                  topFixes: [],
+                  notes: "Clean builder post.",
+                };
+              }
+              return "Swapped HNSW for a float32 scan on 14k chunks.";
+            },
+          });
+          const mockStore = new RealTalkStore(":memory:");
+          const mockEngine = new RealTalkEngine(mockStore, mockLlm, mockConfig);
+          try {
+            const report = await mockEngine.runShortPostEval({
+              fixture,
+              styleId: opts.style,
+              seed: opts.seed,
+              maxItems: opts.max,
+              includeBaseline: opts.baseline,
+              includeRubric: opts.rubric,
+              allowSameFamily: opts.allowSameFamily,
+              minFoolScore: opts.minFool,
+              maxAvgSlopPer1k: opts.maxSlop,
+              maxAvgSlopScore: opts.maxSlopScore,
+            });
+            outputResult(
+              jsonMode,
+              report,
+              `Short-Post CI Benchmark (${report.fixtureName} v${report.fixtureVersion}, seed=${report.seed}, items=${report.itemCount}): ${report.passed ? "PASS" : "FAIL"} | fool=${report.realTalkAvgFoolScore.toFixed(3)} slop/1k=${report.avgSlopPer1k.toFixed(2)} slopScore=${report.avgSlopScore.toFixed(2)} dist=${report.avgStylometricDistance.toFixed(3)}`,
+            );
+            if (!report.passed) deps.onExitCode?.(1);
+          } finally {
+            mockStore.close();
+          }
+          return;
+        }
+        await withEngine("eval:short-post", async ({ engine, json }) => {
+          const baseDir = deps.cwd ?? process.cwd();
+          const defaultPrivate = resolve(baseDir, "evals/short-post/private/v5-hydrated.json");
+          const defaultCi = resolve(baseDir, "evals/short-post/ci-fixture.json");
+          const fixturePath = opts.fixture
+            ? resolve(baseDir, opts.fixture)
+            : existsSync(defaultPrivate)
+              ? defaultPrivate
+              : defaultCi;
+          if (!existsSync(fixturePath)) {
+            throw new RealTalkError(
+              "VALIDATION_ERROR",
+              `Short-post fixture not found: ${fixturePath}`,
+            );
+          }
+          const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as ShortPostFixture;
+          const report = await engine.runShortPostEval({
+            fixture,
+            styleId: opts.style,
+            seed: opts.seed,
+            maxItems: opts.max,
+            includeBaseline: opts.baseline,
+            includeRubric: opts.rubric,
+            allowSameFamily: opts.allowSameFamily,
+            minFoolScore: opts.minFool,
+            maxAvgSlopPer1k: opts.maxSlop,
+            maxAvgSlopScore: opts.maxSlopScore,
+          });
+          outputResult(
+            json,
+            report,
+            [
+              `Short-Post Benchmark (${report.fixtureName} v${report.fixtureVersion}, style=${report.styleId}, seed=${report.seed}, items=${report.itemCount}):`,
+              `  Status                 : ${report.passed ? "PASS" : "FAIL"}`,
+              report.baselineAvgFoolScore !== undefined
+                ? `  Baseline avg foolScore : ${report.baselineAvgFoolScore.toFixed(3)}`
+                : undefined,
+              `  realTalk avg foolScore : ${report.realTalkAvgFoolScore.toFixed(3)}`,
+              report.avgRubricScore !== undefined
+                ? `  Avg Rubric score       : ${report.avgRubricScore.toFixed(2)}/5`
+                : undefined,
+              `  Avg slop / 1k          : ${report.avgSlopPer1k.toFixed(2)} (hitRate=${(report.antiSlopHitRate * 100).toFixed(1)}%)`,
+              `  Avg slopScore (0-100)  : ${report.avgSlopScore.toFixed(2)}`,
+              `  Avg stylometric dist   : ${report.avgStylometricDistance.toFixed(3)}`,
+              ...report.regressions.map((r) => `  REGRESSION: ${r}`),
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          );
+          if (!report.passed) {
+            deps.onExitCode?.(1);
+          }
+        });
+      },
+    );
+
+  // rt reply (M4 replywright thin wrapper — strictly approval-gated, zero auto-post)
+  program
+    .command("reply [postFile]")
+    .description(
+      "Draft an approval-gated X reply (15-45 words) via Writer -> Cross-Family Critic (no auto-post)",
+    )
+    .requiredOption("-s, --style <styleId>", "Target style ID")
+    .option("--post <text>", "Source X post text (or pass file / stdin)")
+    .option("--author <handle>", "Source post author handle (e.g. @karpathy)")
+    .option("--angle <hint>", "Optional reply angle or concrete point to make")
+    .option("--watch <context>", "Optional watch-list / builder context note")
+    .option("--verify", "Run Blind Lineup + Rubric verification (requires cross-family judge)", false)
+    .option("--allow-same-family", "Allow running without distinct cross-family critic/judge", false)
+    .action(
+      async (
+        postFile: string | undefined,
+        opts: {
+          style: string;
+          post?: string;
+          author?: string;
+          angle?: string;
+          watch?: string;
+          verify?: boolean;
+          allowSameFamily?: boolean;
+        },
+      ) => {
+        await withEngine("reply", async ({ engine, json }) => {
+          const sourcePost = opts.post ?? readInputText(postFile, deps);
+          if (!sourcePost.trim()) {
+            throw new RealTalkError(
+              "VALIDATION_ERROR",
+              "Provide source post via --post, file path, or stdin.",
+            );
+          }
+          const res = await engine.draftReply({
+            sourcePost,
+            sourceAuthor: opts.author,
+            styleId: opts.style,
+            angleHint: opts.angle,
+            watchContext: opts.watch,
+            verify: opts.verify,
+            allowSameFamily: opts.allowSameFamily,
+          });
+          outputResult(
+            json,
+            res,
+            [
+              `[APPROVAL REQUIRED | autoPosted=false | status=${res.status}] Draft ${res.draftId} (${res.wordCount} words, critic=${res.criticStatus} rounds=${res.criticRounds})`,
+              `---`,
+              res.replyText,
+              `---`,
+              res.remainingIssues.length > 0
+                ? `Remaining issues: ${res.remainingIssues.join("; ")}`
+                : undefined,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          );
+        });
+      },
+    );
 
   // rt learn record / improve / approve (M4)
   const learnCmd = program

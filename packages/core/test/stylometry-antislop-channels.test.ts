@@ -3,6 +3,7 @@ import {
   applyDeterministicFixes,
   computeEnMeasurements,
   computeMeasurementsBundle,
+  computeSlopScore,
   computeStylometricDistance,
   computeZhMeasurements,
   formatForChannel,
@@ -217,6 +218,24 @@ describe("antislop & deterministic top-edit", () => {
     expect(zhFix.fixedText).toContain("1,024");
     expect(zhFix.fixedText).not.toContain("值得注意的是");
     expect(zhFix.fixedText).toContain("模型在 `a,b`");
+  });
+
+  it("flags X-specific banned openers, appositives, codas and computes deterministic slopScore", () => {
+    const cleanTweet =
+      "Swapped sqlite-vec for a flat float32 scan on 14k chunks and latency dropped from 42ms to 3.1ms.";
+    const sloppyTweet =
+      "Here's the thing: vibe coding is a new paradigm of synergistic engineering. More products should work like this.";
+
+    const cleanHits = scanAntiSlop({ text: cleanTweet, lang: "en", channel: "x" });
+    expect(cleanHits).toHaveLength(0);
+    expect(computeSlopScore({ text: cleanTweet, lang: "en", channel: "x" })).toBe(0);
+
+    const sloppyHits = scanAntiSlop({ text: sloppyTweet, lang: "en", channel: "x" });
+    const ruleIds = sloppyHits.map((h) => h.ruleId);
+    expect(ruleIds).toContain("en-x-banned-openers");
+    expect(ruleIds).toContain("en-x-encyclopedic-appositive");
+    expect(ruleIds).toContain("en-x-ai-coda");
+    expect(computeSlopScore({ text: sloppyTweet, lang: "en", channel: "x" })).toBeGreaterThan(40);
   });
 });
 

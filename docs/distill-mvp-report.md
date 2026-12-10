@@ -1,5 +1,7 @@
 # realTalk 蒸馏 MVP 评估报告
 
+> **已归档 / 历史快照**：生成于 2026-12-06 21:37，当时多数 style 评估尚未跑完，表中「未完成」已过时。现状以 `docs/distill-mvp-gemini4-neon-report.md` 与主库 `~/.realtalk/realtalk.db` 为准。
+
 > 生成时间：2026-12-06 21:37（Asia/Shanghai）  
 > 路由：writer = `catpaw-cli/MiniMax-M4`，fast = `catpaw-ide/deepseek-v4.1-flash-1017`，judge = `catpaw-cli/kimi-k3.1-pro`（跨族）  
 > 验收线：`realTalkAvgFoolScore ≥ 0.5`（`docs/09-mvp-plan.md` 的 exit gate）

@@ -65,7 +65,7 @@ function extractChatMessages(req: Readonly<AxChatRequest<unknown>>): {
 
 export function createAxBridgeService(
   llm: LlmClient,
-  role: "writer" | "fast" = "writer",
+  role: "writer" | "critic" | "fast" = "writer",
 ): AxMockAIService<string> {
   return new AxMockAIService<string>({
     name: `realtalk-${role}-bridge`,
@@ -163,8 +163,6 @@ export async function optimizeStyleAgents(
   }
 
   const judge = new SqliteBlindLineupJudge(store, llm, config);
-  const studentAI = createAxBridgeService(llm, "writer");
-  const teacherAI = createAxBridgeService(llm, "writer");
 
   const scoreDraftProxy = async (params: {
     draftText: string;
@@ -197,6 +195,10 @@ export async function optimizeStyleAgents(
   const artifacts: CompiledArtifact[] = [];
 
   for (const agentName of targetAgents) {
+    const agentRole: "writer" | "critic" = agentName === "critic" ? "critic" : "writer";
+    const agentModelId = agentName === "critic" ? roles.critic.model : roles.writer.model;
+    const studentAI = createAxBridgeService(llm, agentRole);
+    const teacherAI = createAxBridgeService(llm, agentRole);
     type AgentIn = {
       itemId: string;
       brief: string;
@@ -316,7 +318,7 @@ export async function optimizeStyleAgents(
     const saved = store.saveCompiledArtifact({
       styleId,
       agentName,
-      modelId,
+      modelId: agentModelId,
       optimizer: optimizerKind,
       instruction: compiledInstruction,
       demos: compiledDemos,

@@ -142,6 +142,8 @@ function createCliMockLlm() {
           argumentDepth: 4.5,
           antiSlopCleanliness: 5,
           channelFit: 4.5,
+          concreteSpecificity: 4.5,
+          openingHook: 4.0,
           notes: "Solid match.",
         };
       }
@@ -463,6 +465,43 @@ describe("CLI end-to-end (--json + stdin + temp SQLite)", () => {
     const missingErr = await execInProcess(["style", "show", "non-existent"], { dataDir, llm });
     expect(missingErr.code).toBe(1);
     expect(JSON.parse(missingErr.stderr).code).toBe("STYLE_NOT_FOUND");
+
+    // 9. Short-post benchmark CLI & approval-gated reply CLI
+    const ciFixture = resolve(__dirname, "../../../evals/short-post/ci-fixture.json");
+    // Single-family env fails closed on short-post eval unless --allow-same-family
+    const sameFamilyShortEval = await execInProcess(
+      ["eval", "short-post", "--fixture", ciFixture, "--seed", "42"],
+      { dataDir, llm },
+    );
+    expect(sameFamilyShortEval.code).toBe(1);
+
+    // Dual-family env passes short-post eval cleanly
+    const shortEvalRes = await execInProcess(
+      ["eval", "short-post", "--fixture", ciFixture, "--seed", "42", "--rubric"],
+      { dataDir, llm, env: { GEMINI_API_KEY: "gm-test", OPENAI_API_KEY: "oa-test" } },
+    );
+    expect(shortEvalRes.code).toBe(0);
+    expect(shortEvalRes.json.passed).toBe(true);
+    expect(shortEvalRes.json.realTalkAvgFoolScore).toBe(1);
+
+    const replyRes = await execInProcess(
+      ["reply", "--post", "Benchmarking sqlite-vec vs flat float32 scan on 14k chunks", "--author", "@builder", "-s", "demo"],
+      { dataDir, llm },
+    );
+    expect(replyRes.code).toBe(0);
+    expect(replyRes.json.status).toBe("pending_approval");
+    expect(replyRes.json.approvalRequired).toBe(true);
+    expect(replyRes.json.autoPosted).toBe(false);
+
+    // 10. Dual-family doctor reports both criticCrossFamily and judgeCrossFamily
+    const dualDocRes = await execInProcess(["doctor"], {
+      dataDir,
+      llm,
+      env: { GEMINI_API_KEY: "gm-test", OPENAI_API_KEY: "oa-test" },
+    });
+    expect(dualDocRes.code).toBe(0);
+    expect(dualDocRes.json.criticCrossFamily).toBe(true);
+    expect(dualDocRes.json.judgeCrossFamily).toBe(true);
   });
 
   it("executes built CLI binary dist/index.js cleanly in a real child process", () => {

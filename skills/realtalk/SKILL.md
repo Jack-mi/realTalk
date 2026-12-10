@@ -22,7 +22,7 @@ Use `rt` via shell with `--json` whenever the user asks you to write, rewrite, c
 
    ```bash
    rt style create "<Author Name>" --id <styleId> --json
-   rt style add <styleId> --file <dir_or_file> -c <x|newsletter|xiaohongshu|wechat> --json   # supports .md/.txt/.html/.docx/.pdf
+   rt style add <styleId> --file <dir_or_file> -c <x|newsletter|xiaohongshu|wechat> --min-chars 100 --json   # supports .md/.txt/.html/.docx/.pdf
    rt style add <styleId> --rss <feedUrl> --limit 40 --json
    rt style add <styleId> --site <siteUrl> --limit 40 --json
    rt style build <styleId> --json
@@ -64,7 +64,9 @@ Use `rt` via shell with `--json` whenever the user asks you to write, rewrite, c
    rt rate <draft.md> -s <styleId> -c <channel> --rubric --json
    rt eval build <styleId> --json
    rt eval run <styleId> --baseline --rubric --json
+   rt eval short-post --seed 42 --rubric --json
    rt eval history <styleId> --json
+   rt reply --post "<source tweet>" --author @handle -s <styleId> --verify --json   # strictly approval-gated (autoPosted=false)
 
    # Diff learning & DSPy/Ax optimization
    rt learn record <final.md> --draft <draftId> --json

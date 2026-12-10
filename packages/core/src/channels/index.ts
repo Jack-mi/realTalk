@@ -14,11 +14,12 @@ export const CHANNEL_SPECS: Record<Channel, ChannelSpec> = {
     channel: "x",
     allowMarkdown: false,
     maxBodyWeight: 280,
+    recommendedRange: { min: 15, max: 45, unit: "word" },
     splitThread: true,
     threadTargetRange: [220, 270],
     hashtagRange: [0, 2],
     systemNotes:
-      "Plain text only (no Markdown syntax or bullet lists). Match the author's actual post length, opening cadence, and closing habits from the StyleProfile and exemplars rather than forcing a generic thread-hook template. Preserve exact model names, numbers, and links; limit hashtags to 0-2 (0 if the author rarely uses hashtags).",
+      "Plain text only (no Markdown syntax or bullet lists). Match the author's actual post length, opening cadence, and closing habits from the StyleProfile and exemplars rather than forcing a generic thread-hook template. Include at least one concrete noun, version, command, or real number from the brief; NEVER restate or paraphrase a quoted/target post; avoid banned openers ('Here's the thing', 'Unpopular opinion', 'Roughly 99% of'), encyclopedic appositives ('X is a new mode of...'), symmetrical triads, or aphoristic codas. Preserve exact model names, numbers, and links; limit hashtags to 0-2 (0 if the author rarely uses hashtags).",
   },
   newsletter: {
     channel: "newsletter",

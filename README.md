@@ -26,9 +26,16 @@ pnpm build
 pnpm test
 ```
 
-Check environment and provider readiness (reads `OPENAI_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, or `OPENROUTER_API_KEY`, or `~/.realtalk/realtalk.config.json`):
+Check environment and provider readiness (auto-wires `OPENAI_API_KEY` + `GEMINI_API_KEY`/`GOOGLE_API_KEY` simultaneously for dual-family `writer` + `critic`/`judge`, or reads `~/.realtalk/config.json` / `./realtalk.config.json`):
 
 ```bash
+# Recommended dual-family env setup (e.g. Gemini writer + OpenAI critic/judge, or custom bindings):
+export GEMINI_API_KEY="..."
+export OPENAI_API_KEY="..."
+# Optional explicit role bindings (provider:model):
+# export REALTALK_WRITER="google:gemini-2.5-pro"
+# export REALTALK_CRITIC="openai:gpt-4.1"
+# export REALTALK_JUDGE="openai:gpt-4.1"
 rt doctor --json
 ```
 
@@ -47,9 +54,11 @@ rt write "Why local SQLite vector search beats hosted DBs" -s simon -c x --mode 
 rt rewrite draft.md -s simon -c wechat --verify
 cat draft.md | rt clean --lang zh
 
-# 4. Run back-translation held-out eval, record edits, evolve style rules, or optimize prompts
+# 4. Run back-translation held-out eval, short-post benchmark, record edits, evolve style rules, or optimize prompts
 rt eval build simon --max 10
 rt eval run simon --baseline --rubric
+rt eval short-post --seed 42 --rubric
+rt reply --post "KV cache quantization cut VRAM 3x..." --author @builder -s simon --verify
 rt learn record edited.md --draft <draftId>
 rt learn improve simon
 rt optimize simon --optimizer gepa

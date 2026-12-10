@@ -1,5 +1,7 @@
 # realTalk 蒸馏 MVP — 交接说明（给 AntiGravity）
 
+> **已归档 / 历史快照**：写于 2026-12-06 22:31，文中「换 Gemini 4 重跑」的交接目标已被 2026-12-07 的实际实验取代，进度表已过时。现状以 `docs/distill-mvp-gemini4-neon-report.md` 为准。
+
 > 目的：把 5 个 style 的评估换成 **Gemini 4**（CatPaw IDE 渠道）再跑一遍，对比不同 writer 模型的效果。
 > 本文档只讲"现在在做什么、怎么跑、别踩什么坑"。
 

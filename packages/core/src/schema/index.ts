@@ -19,16 +19,30 @@ export interface StyleCalibration {
   detectedConventions?: string[];
 }
 
-export type AgentRole = "writer" | "fast" | "judge";
-export const AgentRoleSchema = z.enum(["writer", "fast", "judge"]);
+export type AgentRole = "writer" | "critic" | "fast" | "judge";
+export const AgentRoleSchema = z.enum(["writer", "critic", "fast", "judge"]);
 
-export type ModelFamily = "anthropic" | "openai" | "google" | "deepseek" | "qwen" | "unknown";
+export type ModelFamily =
+  | "anthropic"
+  | "openai"
+  | "google"
+  | "deepseek"
+  | "qwen"
+  | "moonshot"
+  | "zhipu"
+  | "minimax"
+  | "meta"
+  | "unknown";
 export const ModelFamilySchema = z.enum([
   "anthropic",
   "openai",
   "google",
   "deepseek",
   "qwen",
+  "moonshot",
+  "zhipu",
+  "minimax",
+  "meta",
   "unknown",
 ]);
 
@@ -48,6 +62,7 @@ export interface ModelBinding {
   provider: string;
   model: string;
   family?: ModelFamily;
+  apiMode?: "chat" | "responses";
   temperature?: number;
   maxTokens?: number;
   reasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
@@ -57,6 +72,7 @@ export const ModelBindingSchema = z.object({
   provider: z.string().min(1),
   model: z.string().min(1),
   family: ModelFamilySchema.optional(),
+  apiMode: z.enum(["chat", "responses"]).optional(),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(1).optional(),
   reasoningEffort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]).optional(),
@@ -89,6 +105,7 @@ export interface RealTalkConfig {
   providers: Record<string, ProviderConfig>;
   roles: {
     writer: ModelBinding;
+    critic?: ModelBinding;
     fast?: ModelBinding;
     judge?: ModelBinding;
     judgeSecondary?: ModelBinding;
@@ -101,6 +118,8 @@ export interface RealTalkConfig {
   pricing?: Record<string, { inputPer1M: number; outputPer1M: number }>;
   eval: {
     requireCrossFamilyJudge: boolean;
+    requireCrossFamilyCritic: boolean;
+    strictCrossFamily: boolean;
     passThreshold: number;
     lineupDistractors: number;
     lineupShuffles: number;
@@ -113,6 +132,7 @@ export interface RealTalkConfig {
   limits: {
     maxInterviewRounds: number;
     maxRewriteAttempts: number;
+    maxCriticRevisions: number;
     channelConcurrency: number;
   };
   corpus?: {
@@ -129,6 +149,7 @@ export const RealTalkConfigSchema = z.object({
   providers: z.record(z.string(), ProviderConfigSchema).default({}),
   roles: z.object({
     writer: ModelBindingSchema,
+    critic: ModelBindingSchema.optional(),
     fast: ModelBindingSchema.optional(),
     judge: ModelBindingSchema.optional(),
     judgeSecondary: ModelBindingSchema.optional(),
@@ -152,6 +173,8 @@ export const RealTalkConfigSchema = z.object({
   eval: z
     .object({
       requireCrossFamilyJudge: z.boolean().default(true),
+      requireCrossFamilyCritic: z.boolean().default(true),
+      strictCrossFamily: z.boolean().default(false),
       passThreshold: z.number().min(0).max(1).default(0.5),
       lineupDistractors: z.number().int().min(2).max(10).default(4),
       lineupShuffles: z.number().int().min(1).max(10).default(3),
@@ -163,6 +186,8 @@ export const RealTalkConfigSchema = z.object({
     })
     .default({
       requireCrossFamilyJudge: true,
+      requireCrossFamilyCritic: true,
+      strictCrossFamily: false,
       passThreshold: 0.5,
       lineupDistractors: 4,
       lineupShuffles: 3,
@@ -176,11 +201,13 @@ export const RealTalkConfigSchema = z.object({
     .object({
       maxInterviewRounds: z.number().int().min(0).max(5).default(1),
       maxRewriteAttempts: z.number().int().min(1).max(5).default(2),
+      maxCriticRevisions: z.number().int().min(1).max(3).default(2),
       channelConcurrency: z.number().int().min(1).max(8).default(2),
     })
     .default({
       maxInterviewRounds: 1,
       maxRewriteAttempts: 2,
+      maxCriticRevisions: 2,
       channelConcurrency: 2,
     }),
   corpus: z
@@ -637,13 +664,27 @@ export interface AgentWriterInput {
   targetLengthRange?: { min: number; target: number; max: number };
 }
 
+export interface AgentCriticFlaggedSpan {
+  quote: string;
+  issue: string;
+  instruction?: string;
+}
+
 export interface AgentCriticOutput {
   issues: string[];
+  flaggedSpans?: AgentCriticFlaggedSpan[];
   revisedDraft: string;
 }
 
+export const AgentCriticFlaggedSpanSchema = z.object({
+  quote: z.string(),
+  issue: z.string(),
+  instruction: z.string().optional(),
+});
+
 export const AgentCriticOutputSchema = z.object({
   issues: z.array(z.string()),
+  flaggedSpans: z.array(AgentCriticFlaggedSpanSchema).default([]),
   revisedDraft: z.string().min(1),
 });
 
@@ -782,6 +823,7 @@ export interface QualityReport {
   rubric?: RubricScores;
   stylometricDistance: number;
   slopHits: Finding[];
+  slopScore?: number;
   verbatim: {
     maxNgram: number;
     unit: "char" | "word";
@@ -796,6 +838,20 @@ export interface QualityReport {
   };
   warnings: string[];
   judgeSameFamily: boolean;
+  criticSameFamily?: boolean;
+  criticStatus?: "PASS" | "REVISED" | "SKIP";
+  criticRounds?: number;
+  criticRemainingIssues?: string[];
+  rolesUsed?: Partial<
+    Record<
+      AgentRole,
+      {
+        provider: string;
+        model: string;
+        family: ModelFamily;
+      }
+    >
+  >;
 }
 
 export interface DraftOutput {
@@ -931,4 +987,97 @@ export interface UsageSummary {
     outputTokens: number;
     estimatedCostUsd: number;
   }>;
+}
+
+export interface ShortPostFixtureItem {
+  id: string;
+  groupId?: string;
+  author: string;
+  lang: Lang;
+  split: "train" | "eval" | "creator_holdout";
+  spark: string;
+  humanText: string;
+  aiDistractors?: string[];
+  sourcePost?: string;
+}
+
+export interface ShortPostFixture {
+  version: string;
+  name: string;
+  description?: string;
+  thresholds?: {
+    minFoolScore?: number;
+    maxAvgSlopPer1k?: number;
+    maxAvgSlopScore?: number;
+    maxAvgStylometricDistance?: number;
+    minRubricOverall?: number;
+  };
+  styleSamples: Array<{
+    id: string;
+    author: string;
+    lang: Lang;
+    split: "train" | "held_out";
+    text: string;
+  }>;
+  evalItems: ShortPostFixtureItem[];
+}
+
+export interface ShortPostEvalItemReport {
+  id: string;
+  author: string;
+  draftText: string;
+  foolScore?: number;
+  baselineFoolScore?: number;
+  rubricOverall?: number;
+  slopHitsCount: number;
+  slopPer1k: number;
+  slopScore: number;
+  stylometricDistance: number;
+  criticStatus?: "PASS" | "REVISED" | "SKIP";
+  criticRounds?: number;
+  caughtReasons: string[];
+}
+
+export interface ShortPostEvalReport {
+  fixtureName: string;
+  fixtureVersion: string;
+  styleId: string;
+  seed: number;
+  itemCount: number;
+  realTalkAvgFoolScore: number;
+  baselineAvgFoolScore?: number;
+  avgRubricScore?: number;
+  avgSlopPer1k: number;
+  avgSlopScore: number;
+  antiSlopHitRate: number;
+  avgStylometricDistance: number;
+  passed: boolean;
+  regressions: string[];
+  rolesUsed: Partial<
+    Record<AgentRole, { provider: string; model: string; family: ModelFamily }>
+  >;
+  items: ShortPostEvalItemReport[];
+}
+
+export interface ReplyDraftRequest {
+  sourcePost: string;
+  sourceAuthor?: string;
+  styleId: string;
+  angleHint?: string;
+  watchContext?: string;
+  verify?: boolean;
+  allowSameFamily?: boolean;
+}
+
+export interface ReplyDraftResponse {
+  status: "pending_approval" | "skipped";
+  approvalRequired: true;
+  autoPosted: false;
+  draftId: string;
+  replyText: string;
+  wordCount: number;
+  criticStatus: "PASS" | "REVISED" | "SKIP";
+  criticRounds: number;
+  remainingIssues: string[];
+  report: QualityReport;
 }

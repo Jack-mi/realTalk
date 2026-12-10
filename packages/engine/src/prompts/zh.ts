@@ -124,9 +124,14 @@ export const ZH_PROMPT_TRACK: PromptTrack = {
       "- 对齐定量文体靶标（篇幅字当量区间、单篇段落数、句长、全角标点纯度、盘古空格、中英混排率、语气词与口语连接词密度）。禁止把致密段落切碎成满屏 1 句话鸡汤短段，也禁止堆出整整齐齐的AI公文段落。",
       "- 彻底杜绝中文 AI 腔与翻译腔：禁用「值得注意的是」「不可否认的是」「总而言之」「归根结底」「毋庸置疑」「赋能/抓手/生态矩阵/闭环」「在这个快速变化的时代」「不仅…更…」「不是…而是…」高频排比、机械「首先/其次/最后」枚举、对称对比表以及 emoji 卡片清单。",
       "- 当 MASTER BRIEF 含 primaryQuotes 时，让原引文自然撑起论据，只补简练、有增量的个人评述，不要把引文换词复述两三段。",
+      channelSpec.channel === "x"
+        ? "- X 短帖铁律：至少锚定一个来自 Brief 的具体名词、工具名或真实数字；严禁复述原帖/引文内容；严禁套用百科式下定义、镜像假百分比、工整三段论排比、套路开场（「说实话现在很多人」「在这个时代」）或升华互动结尾（「你怎么看？」）。"
+        : "",
       "- 若渠道为 x，严禁使用 Markdown 列表符号（- / * / •），用自然中文句子与段落表达。",
       '返回 JSON：{ "rawText": string, "titleOptions"?: string[], "subtitleOrDigest"?: string }。',
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
   },
 
   buildWriterLengthInstruction({ targetLengthRange, targetLength }) {
@@ -220,9 +225,12 @@ export const ZH_PROMPT_TRACK: PromptTrack = {
       "4. 对齐作者真实段落块密度：严格按 STYLE GUIDE 的单篇段落数分布处理，不要把连续论述切碎成满屏 1 句话微段落。",
       "5. 清除第三人称转述（「作者认为」「本文指出」），还原作者第一人称口吻；遇到引用他人观点（primaryQuotes）时，砍掉把原话换词复述一遍的冗余评述。",
       "6. 死守事实边界：保留 Brief 中的专有名词、版本号、数据与核心产物，只做结构提纯与文风对齐，绝不新增编造事实。",
+      channelSpec.channel === "x"
+        ? "7. X 短帖专审：标出并砍掉任何复述原帖、百科下定义、工整三段论对称、套路开场或升华互动结尾；如仍有问题，在 flaggedSpans 中给出 exact quote 供局部定向重写。"
+        : "",
       compiled ? `已编译 Critic 指导：\n${compiled.instruction}` : "",
       `语言：zh（中文）。渠道：${channelSpec.channel}。`,
-      '返回 JSON：{ "issues": string[], "revisedDraft": string }。',
+      '返回 JSON：{ "issues": string[], "flaggedSpans"?: [{ "quote": string, "issue": string, "instruction"?: string }], "revisedDraft": string }。',
     ]
       .filter(Boolean)
       .join("\n");

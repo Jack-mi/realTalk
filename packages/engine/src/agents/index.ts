@@ -35,23 +35,32 @@ import {
   type RealTalkConfig,
   RealTalkError,
   type RefineRequest,
+  type ReplyDraftRequest,
+  type ReplyDraftResponse,
   type RetrievedExemplar,
   resolveEffectiveRoles,
   restoreProtectedZones,
   type SessionRespondRequest,
+  type ShortPostEvalReport,
+  type ShortPostFixture,
   type StyleProfile,
   type StyleRegister,
   segmentSentences,
+  sha256,
   type TokenUsage,
+  tokenizeForFts,
+  validateCrossFamilyRoles,
   type ZhMeasurements,
 } from "@realtalk/core";
 import { z } from "zod";
+import { chunkCleanProse } from "../corpus/index.js";
 import {
   buildBackTranslationEvalDataset,
   checkFidelity,
   evaluateDraftQuality,
   runBackTranslationEval,
   runBlindLineupSanityCheck,
+  runShortPostEval,
   SqliteBlindLineupJudge,
 } from "../eval/index.js";
 import { addTokenUsage } from "../llm/index.js";
@@ -64,7 +73,7 @@ import {
 } from "../profile/index.js";
 import { getPromptTrack, type PromptRegisterContext } from "../prompts/index.js";
 import { SqliteRetrievalService } from "../retrieval/index.js";
-import type { RealTalkStore } from "../store/index.js";
+import { RealTalkStore } from "../store/index.js";
 
 const InterviewerBriefOnlySchema = z.object({
   sufficient: z.boolean().optional(),
@@ -633,7 +642,14 @@ export async function runEditorialCritic(params: {
   channelSpec: ChannelSpec;
   lang: Lang;
   compiled?: CompiledArtifact;
-}): Promise<{ issues: string[]; revisedDraft: string; usage: TokenUsage }> {
+}): Promise<{
+  issues: string[];
+  flaggedSpans: Array<{ quote: string; issue: string; instruction?: string }>;
+  revisedDraft: string;
+  usage: TokenUsage;
+  model: string;
+  family: string;
+}> {
   const track = getPromptTrack(params.lang);
   const regCtx = resolveRegisterContext(params.profile, params.channelSpec.channel);
   const system = track.buildCriticSystem({
@@ -676,7 +692,7 @@ export async function runEditorialCritic(params: {
     .join("\n");
 
   const res = await params.llm.generateObject({
-    role: "writer",
+    role: "critic",
     system,
     prompt,
     schema: AgentCriticOutputSchema,
@@ -685,8 +701,189 @@ export async function runEditorialCritic(params: {
 
   return {
     issues: res.data.issues,
+    flaggedSpans: res.data.flaggedSpans ?? [],
     revisedDraft: res.data.revisedDraft,
     usage: res.usage,
+    model: res.model,
+    family: res.family,
+  };
+}
+
+export async function runSpanRewriter(params: {
+  llm: LlmClient;
+  draftText: string;
+  issues: string[];
+  flaggedSpans?: Array<{ quote: string; issue: string; instruction?: string }>;
+  brief: MasterBrief;
+  profile: StyleProfile;
+  channelSpec: ChannelSpec;
+  lang: Lang;
+  compiled?: CompiledArtifact;
+}): Promise<{ rawText: string; usage: TokenUsage }> {
+  const system =
+    params.lang === "zh"
+      ? [
+          "你是 Writer agent（局部定向修订）。",
+          "只修改 Critic 标出的问题片段（flaggedSpans / issues），未标出的句子与段落原样保留。",
+          "严禁编造 MASTER BRIEF 之外的新事实或数字，必须原样保留所有 [[MASK_xxx]] 占位符。",
+          `目标渠道：${params.channelSpec.channel}。${params.channelSpec.systemNotes}`,
+          '返回 JSON：{ "rawText": string }。',
+        ].join("\n")
+      : [
+          "You are the Writer agent performing a targeted span-only revision.",
+          "Revise ONLY the flagged spans / issues identified by the cross-family Critic; keep all unflagged sentences verbatim.",
+          "Never invent facts outside MASTER BRIEF and preserve all [[MASK_xxx]] placeholders verbatim.",
+          `Target channel: ${params.channelSpec.channel}. ${params.channelSpec.systemNotes}`,
+          'Return JSON: { "rawText": string }.',
+        ].join("\n");
+
+  const spanText =
+    params.flaggedSpans && params.flaggedSpans.length > 0
+      ? params.flaggedSpans
+          .map(
+            (s, i) =>
+              `${i + 1}. Quote: "${s.quote}"\n   Issue: ${s.issue}${s.instruction ? `\n   Fix: ${s.instruction}` : ""}`,
+          )
+          .join("\n")
+      : "(No exact span quotes provided; revise only the sentences responsible for the listed issues.)";
+
+  const prompt = [
+    "MASTER BRIEF:",
+    JSON.stringify(params.brief, null, 2),
+    "",
+    "STYLE GUIDE:",
+    buildStylePromptContext(params.profile, params.channelSpec.channel, params.compiled, params.lang),
+    "",
+    "CRITIC ISSUES:",
+    params.issues.map((iss) => `- ${iss}`).join("\n"),
+    "",
+    "FLAGGED SPANS (REVISE ONLY THESE):",
+    spanText,
+    "",
+    "CURRENT DRAFT:",
+    params.draftText,
+  ].join("\n");
+
+  const res = await params.llm.generateObject({
+    role: "writer",
+    system,
+    prompt,
+    schema: WriterOutputSchema,
+    temperature: 0.45,
+  });
+
+  return { rawText: res.data.rawText, usage: res.usage };
+}
+
+export async function runCriticRevisionLoop(params: {
+  llm: LlmClient;
+  draftText: string;
+  brief: MasterBrief;
+  profile: StyleProfile;
+  channelSpec: ChannelSpec;
+  lang: Lang;
+  compiledWriter?: CompiledArtifact;
+  compiledCritic?: CompiledArtifact;
+  maxRevisions?: number;
+  preserveMasksFrom?: string;
+}): Promise<{
+  text: string;
+  status: "PASS" | "REVISED" | "SKIP";
+  rounds: number;
+  remainingIssues: string[];
+  usage: TokenUsage;
+  criticModel: string;
+  criticFamily: string;
+}> {
+  const maxRevisions = Math.max(1, params.maxRevisions ?? 2);
+  let totalUsage: TokenUsage = { input: 0, output: 0 };
+
+  let critic = await runEditorialCritic({
+    llm: params.llm,
+    draftText: params.draftText,
+    brief: params.brief,
+    profile: params.profile,
+    channelSpec: params.channelSpec,
+    lang: params.lang,
+    compiled: params.compiledCritic,
+  });
+  totalUsage = addTokenUsage(totalUsage, critic.usage);
+
+  let currentText =
+    params.preserveMasksFrom && !preservesAllMasks(params.preserveMasksFrom, critic.revisedDraft)
+      ? params.draftText
+      : critic.revisedDraft;
+
+  if (critic.issues.length === 0) {
+    return {
+      text: currentText,
+      status: "PASS",
+      rounds: 0,
+      remainingIssues: [],
+      usage: totalUsage,
+      criticModel: critic.model,
+      criticFamily: critic.family,
+    };
+  }
+
+  let remainingIssues = critic.issues;
+  for (let round = 1; round <= maxRevisions; round++) {
+    const revised = await runSpanRewriter({
+      llm: params.llm,
+      draftText: currentText,
+      issues: remainingIssues,
+      flaggedSpans: critic.flaggedSpans,
+      brief: params.brief,
+      profile: params.profile,
+      channelSpec: params.channelSpec,
+      lang: params.lang,
+      compiled: params.compiledWriter,
+    });
+    totalUsage = addTokenUsage(totalUsage, revised.usage);
+
+    const candidateText =
+      params.preserveMasksFrom && !preservesAllMasks(params.preserveMasksFrom, revised.rawText)
+        ? currentText
+        : revised.rawText;
+
+    critic = await runEditorialCritic({
+      llm: params.llm,
+      draftText: candidateText,
+      brief: params.brief,
+      profile: params.profile,
+      channelSpec: params.channelSpec,
+      lang: params.lang,
+      compiled: params.compiledCritic,
+    });
+    totalUsage = addTokenUsage(totalUsage, critic.usage);
+
+    currentText =
+      params.preserveMasksFrom && !preservesAllMasks(params.preserveMasksFrom, critic.revisedDraft)
+        ? candidateText
+        : critic.revisedDraft;
+    remainingIssues = critic.issues;
+
+    if (remainingIssues.length === 0) {
+      return {
+        text: currentText,
+        status: "REVISED",
+        rounds: round,
+        remainingIssues: [],
+        usage: totalUsage,
+        criticModel: critic.model,
+        criticFamily: critic.family,
+      };
+    }
+  }
+
+  return {
+    text: currentText,
+    status: "SKIP",
+    rounds: maxRevisions,
+    remainingIssues,
+    usage: totalUsage,
+    criticModel: critic.model,
+    criticFamily: critic.family,
   };
 }
 
@@ -875,10 +1072,20 @@ export class RealTalkEngine {
     const retrieval = this.createRetrieval();
     const exemplarLimit = getExemplarCountForConfidence(profile.provenance.confidence);
     const roles = resolveEffectiveRoles(this.config);
+    const crossCheck = validateCrossFamilyRoles(this.config, {
+      checkCritic: true,
+      checkJudge: Boolean(req.verify),
+      failClosed: Boolean(req.verify),
+    });
+    const compiledWriter = this.store.getCompiledArtifact(
+      req.styleId,
+      "writer",
+      roles.writer.model,
+    );
     const compiledCritic = this.store.getCompiledArtifact(
       req.styleId,
       "critic",
-      roles.writer.model,
+      roles.critic.model,
     );
     const sourceUnits = measureTextUnits(req.text);
     const sourceLength = lang === "zh" ? sourceUnits.zhEquivalentUnits : sourceUnits.latinWords;
@@ -938,7 +1145,10 @@ export class RealTalkEngine {
       missingFacts: [],
       addedHallucinations: [],
     };
-    const extraWarnings: string[] = [];
+    const extraWarnings: string[] = [...crossCheck.warnings];
+    let lastCriticLoop:
+      | Awaited<ReturnType<typeof runCriticRevisionLoop>>
+      | undefined;
 
     for (let attempt = 1; attempt <= 2; attempt++) {
       onProgress?.(`Rewriting in ${profile.author.name}'s voice (attempt ${attempt})...`);
@@ -954,20 +1164,24 @@ export class RealTalkEngine {
       });
       totalUsage = addTokenUsage(totalUsage, rewritten.usage);
 
-      onProgress?.(`Running structural critic pass (attempt ${attempt})...`);
-      const critic = await runEditorialCritic({
+      onProgress?.(
+        `Running cross-family critic (${roles.critic.provider}/${roles.critic.model}, attempt ${attempt})...`,
+      );
+      const criticLoop = await runCriticRevisionLoop({
         llm: this.llm,
         draftText: rewritten.rawText,
         brief: rewriteBrief,
         profile,
         channelSpec,
         lang,
-        compiled: compiledCritic,
+        compiledWriter,
+        compiledCritic,
+        maxRevisions: this.config.limits.maxCriticRevisions,
+        preserveMasksFrom: rewritten.rawText,
       });
-      totalUsage = addTokenUsage(totalUsage, critic.usage);
-      const postCriticText = preservesAllMasks(rewritten.rawText, critic.revisedDraft)
-        ? critic.revisedDraft
-        : rewritten.rawText;
+      lastCriticLoop = criticLoop;
+      totalUsage = addTokenUsage(totalUsage, criticLoop.usage);
+      const postCriticText = criticLoop.text;
 
       const topEdited = await runTopEditor({
         llm: this.llm,
@@ -1039,6 +1253,32 @@ export class RealTalkEngine {
     });
 
     report.fidelity = finalFidelity;
+    report.criticSameFamily = roles.criticSameFamily;
+    report.criticStatus = lastCriticLoop?.status;
+    report.criticRounds = lastCriticLoop?.rounds;
+    report.criticRemainingIssues = lastCriticLoop?.remainingIssues;
+    report.rolesUsed = {
+      writer: {
+        provider: roles.writer.provider,
+        model: roles.writer.model,
+        family: roles.writer.resolvedFamily,
+      },
+      critic: {
+        provider: roles.critic.provider,
+        model: roles.critic.model,
+        family: roles.critic.resolvedFamily,
+      },
+      judge: {
+        provider: roles.judge.provider,
+        model: roles.judge.model,
+        family: roles.judge.resolvedFamily,
+      },
+    };
+    if (lastCriticLoop?.status === "SKIP") {
+      extraWarnings.push(
+        `Critic revision cap (${lastCriticLoop.rounds}) reached; status=SKIP with remaining issues: ${lastCriticLoop.remainingIssues.join("; ")}`,
+      );
+    }
     report.warnings.push(...extraWarnings, ...finalFormatted.warnings);
     if (!finalFidelity.passed) {
       report.warnings.push(
@@ -1427,6 +1667,11 @@ export class RealTalkEngine {
     ].join("\n");
 
     const roles = resolveEffectiveRoles(this.config);
+    const crossCheck = validateCrossFamilyRoles(this.config, {
+      checkCritic: true,
+      checkJudge: params.verify,
+      failClosed: params.verify,
+    });
     const compiledWriter = this.store.getCompiledArtifact(
       params.styleId,
       "writer",
@@ -1435,7 +1680,7 @@ export class RealTalkEngine {
     const compiledCritic = this.store.getCompiledArtifact(
       params.styleId,
       "critic",
-      roles.writer.model,
+      roles.critic.model,
     );
 
     this.store.updateSession(params.sessionId, { state: "Drafting" });
@@ -1489,7 +1734,7 @@ export class RealTalkEngine {
           let attemptUsage: TokenUsage = { input: 0, output: 0 };
 
           params.onProgress?.(
-            `[${channel}#${variantIndex}] Writing draft (attempt ${attempt}/${maxAttempts})...`,
+            `[${channel}#${variantIndex}] Writing draft (${roles.writer.provider}/${roles.writer.model}, attempt ${attempt}/${maxAttempts})...`,
           );
           const drafted = await runWriter({
             llm: this.llm,
@@ -1508,22 +1753,26 @@ export class RealTalkEngine {
           });
           attemptUsage = addTokenUsage(attemptUsage, drafted.usage);
 
-          params.onProgress?.(`[${channel}#${variantIndex}] Critic review...`);
-          const critic = await runEditorialCritic({
+          params.onProgress?.(
+            `[${channel}#${variantIndex}] Critic review (${roles.critic.provider}/${roles.critic.model})...`,
+          );
+          const criticLoop = await runCriticRevisionLoop({
             llm: this.llm,
             draftText: drafted.rawText,
             brief: params.brief,
             profile: params.profile,
             channelSpec,
             lang,
-            compiled: compiledCritic,
+            compiledWriter,
+            compiledCritic,
+            maxRevisions: this.config.limits.maxCriticRevisions,
           });
-          attemptUsage = addTokenUsage(attemptUsage, critic.usage);
+          attemptUsage = addTokenUsage(attemptUsage, criticLoop.usage);
 
           params.onProgress?.(`[${channel}#${variantIndex}] Top-Edit & formatting...`);
           const topEdited = await runTopEditor({
             llm: this.llm,
-            text: critic.revisedDraft,
+            text: criticLoop.text,
             lang,
             channel,
             profile: params.profile,
@@ -1555,7 +1804,33 @@ export class RealTalkEngine {
             runRubric: params.verify,
             shuffles: params.verify ? 1 : undefined,
           });
-          report.warnings.push(...topEdited.warnings, ...formatted.warnings);
+          report.criticSameFamily = roles.criticSameFamily;
+          report.criticStatus = criticLoop.status;
+          report.criticRounds = criticLoop.rounds;
+          report.criticRemainingIssues = criticLoop.remainingIssues;
+          report.rolesUsed = {
+            writer: {
+              provider: roles.writer.provider,
+              model: roles.writer.model,
+              family: roles.writer.resolvedFamily,
+            },
+            critic: {
+              provider: roles.critic.provider,
+              model: roles.critic.model,
+              family: roles.critic.resolvedFamily,
+            },
+            judge: {
+              provider: roles.judge.provider,
+              model: roles.judge.model,
+              family: roles.judge.resolvedFamily,
+            },
+          };
+          if (criticLoop.status === "SKIP") {
+            report.warnings.push(
+              `Critic revision cap (${criticLoop.rounds}) reached; status=SKIP with remaining issues: ${criticLoop.remainingIssues.join("; ")}`,
+            );
+          }
+          report.warnings.push(...crossCheck.warnings, ...topEdited.warnings, ...formatted.warnings);
 
           const score = report.lineup?.foolScore ?? 1;
           const prevBestScore = bestCandidate?.report.lineup?.foolScore ?? -1;
@@ -1565,7 +1840,10 @@ export class RealTalkEngine {
 
           if (!params.verify || !report.lineup) break;
           if (report.lineup.foolScore >= this.config.eval.passThreshold) break;
-          retryFeedback = report.lineup.caughtReasons;
+          retryFeedback = [
+            ...report.lineup.caughtReasons,
+            ...(criticLoop.remainingIssues ?? []),
+          ];
         }
 
         const winner = bestCandidate!;
@@ -1621,7 +1899,7 @@ export class RealTalkEngine {
     const exemplarLimit = getExemplarCountForConfidence(profile.provenance.confidence);
     const roles = resolveEffectiveRoles(this.config);
     const compiledWriter = this.store.getCompiledArtifact(styleId, "writer", roles.writer.model);
-    const compiledCritic = this.store.getCompiledArtifact(styleId, "critic", roles.writer.model);
+    const compiledCritic = this.store.getCompiledArtifact(styleId, "critic", roles.critic.model);
 
     return runBackTranslationEval({
       store: this.store,
@@ -1663,18 +1941,20 @@ export class RealTalkEngine {
           lang: item.lang,
           compiled: compiledWriter,
         });
-        const critic = await runEditorialCritic({
+        const criticLoop = await runCriticRevisionLoop({
           llm: this.llm,
           draftText: drafted.rawText,
           brief: item.brief,
           profile,
           channelSpec,
           lang: item.lang,
-          compiled: compiledCritic,
+          compiledWriter,
+          compiledCritic,
+          maxRevisions: this.config.limits.maxCriticRevisions,
         });
         const topEdited = await runTopEditor({
           llm: this.llm,
-          text: critic.revisedDraft,
+          text: criticLoop.text,
           lang: item.lang,
           channel: item.channel,
           profile,
@@ -1700,9 +1980,378 @@ export class RealTalkEngine {
           excludeDocumentIds: [item.sourceDocumentId],
           runLineup: false,
         });
+        report.criticSameFamily = roles.criticSameFamily;
+        report.criticStatus = criticLoop.status;
+        report.criticRounds = criticLoop.rounds;
+        report.criticRemainingIssues = criticLoop.remainingIssues;
         return { text: formatted.rawText, report };
       },
     });
+  }
+
+  async runShortPostEval(params: {
+    fixture: ShortPostFixture;
+    styleId?: string;
+    seed?: number;
+    maxItems?: number;
+    includeBaseline?: boolean;
+    includeRubric?: boolean;
+    allowSameFamily?: boolean;
+    minFoolScore?: number;
+    maxAvgSlopPer1k?: number;
+    maxAvgSlopScore?: number;
+  }): Promise<ShortPostEvalReport> {
+    let evalStore = this.store;
+    let ownsStore = false;
+    let targetStyleId = params.styleId;
+
+    if (!targetStyleId) {
+      evalStore = new RealTalkStore(":memory:");
+      ownsStore = true;
+      targetStyleId = `short-post-${params.fixture.name.replace(/[^a-z0-9_-]/gi, "-").toLowerCase()}`;
+      evalStore.createStyle({ id: targetStyleId, name: params.fixture.name });
+
+      const seedDoc = (id: string, label: string, text: string, lang: Lang, heldOut: boolean) => {
+        const chunks = chunkCleanProse(text, lang).map((ch, idx) => ({
+          id: `chk_${id}_${idx}`,
+          channel: "x" as const,
+          lang: ch.lang,
+          isHeldOut: heldOut ? 1 : 0,
+          chunkIndex: idx,
+          text: ch.text,
+          segTokens: ch.segTokens,
+        }));
+        if (chunks.length === 0) {
+          chunks.push({
+            id: `chk_${id}_0`,
+            channel: "x" as const,
+            lang,
+            isHeldOut: heldOut ? 1 : 0,
+            chunkIndex: 0,
+            text,
+            segTokens: tokenizeForFts(text, lang),
+          });
+        }
+        evalStore.insertDocumentWithChunks({
+          doc: {
+            id,
+            styleId: targetStyleId!,
+            sourceType: "text",
+            sourceRef: `fixture:${id}`,
+            sourceLabel: label,
+            title: label,
+            contentHash: sha256(text),
+            clusterId: `cl_${id}`,
+            lang,
+            channel: "x",
+            isHeldOut: heldOut ? 1 : 0,
+            rawText: text,
+            cleanText: text,
+            unitCount: measureTextUnits(text).zhEquivalentUnits,
+          },
+          chunks,
+        });
+      };
+
+      for (const sample of params.fixture.styleSamples) {
+        seedDoc(sample.id, sample.author, sample.text, sample.lang, sample.split === "held_out");
+      }
+      // Include unseen-author human eval posts as held-out lineup distractors (excluding item's own id at judge time)
+      for (const item of params.fixture.evalItems) {
+        if (item.split === "eval" && item.humanText.trim().length > 0) {
+          seedDoc(item.id, item.author, item.humanText, item.lang, true);
+        }
+      }
+    }
+
+    try {
+      const profile = await getOrBuildProfile(evalStore, this.llm, targetStyleId);
+      const retrieval = new SqliteRetrievalService(evalStore, {
+        llm: this.llm,
+        config: this.config,
+      });
+      const roles = resolveEffectiveRoles(this.config);
+      const compiledWriter = evalStore.getCompiledArtifact(
+        targetStyleId,
+        "writer",
+        roles.writer.model,
+      );
+      const compiledCritic = evalStore.getCompiledArtifact(
+        targetStyleId,
+        "critic",
+        roles.critic.model,
+      );
+      const channelSpec = getChannelSpec("x");
+      const exemplarLimit = getExemplarCountForConfidence(profile.provenance.confidence);
+
+      return await runShortPostEval({
+        store: evalStore,
+        llm: this.llm,
+        config: this.config,
+        fixture: params.fixture,
+        styleId: targetStyleId,
+        profile,
+        seed: params.seed,
+        maxItems: params.maxItems,
+        includeBaseline: params.includeBaseline,
+        includeRubric: params.includeRubric,
+        allowSameFamily: params.allowSameFamily,
+        minFoolScore: params.minFoolScore,
+        maxAvgSlopPer1k: params.maxAvgSlopPer1k,
+        maxAvgSlopScore: params.maxAvgSlopScore,
+        generateShortPost: async ({ item, retryFeedback }) => {
+          const brief: MasterBrief = {
+            thesis: item.spark,
+            targetAudience: "AI builders and engineers on X",
+            keyEvidence: item.sourcePost ? [item.sourcePost] : [],
+            stance: "Direct, concrete builder observation with zero AI filler",
+            constraints: [
+              "Include at least one concrete noun, tool, artifact, or grounded number.",
+              "Never restate the prompt or quoted post verbatim.",
+              "Avoid banned openers, encyclopedic appositives, and aphoristic wrap-ups.",
+            ],
+            concreteFacts: [item.spark],
+            primaryQuotes: item.sourcePost ? [`${item.author}: "${item.sourcePost}"`] : [],
+            artifacts: [],
+          };
+          const targetLengthRange = resolveTargetLengthRange({
+            store: evalStore,
+            styleId: targetStyleId!,
+            profile,
+            channel: "x",
+            lang: item.lang,
+          });
+          const exemplars = await retrieval.search({
+            styleId: targetStyleId!,
+            query: item.spark,
+            lang: item.lang,
+            channel: "x",
+            limit: exemplarLimit,
+            maxTokenBudget: 2400,
+            targetLength: targetLengthRange?.target,
+          });
+          const drafted = await runWriter({
+            llm: this.llm,
+            input: {
+              brief,
+              profile,
+              exemplars,
+              channelSpec,
+              retryFeedback,
+              targetLengthRange,
+            },
+            lang: item.lang,
+            compiled: compiledWriter,
+          });
+          const criticLoop = await runCriticRevisionLoop({
+            llm: this.llm,
+            draftText: drafted.rawText,
+            brief,
+            profile,
+            channelSpec,
+            lang: item.lang,
+            compiledWriter,
+            compiledCritic,
+            maxRevisions: this.config.limits.maxCriticRevisions,
+          });
+          const topEdited = await runTopEditor({
+            llm: this.llm,
+            text: criticLoop.text,
+            lang: item.lang,
+            channel: "x",
+            profile,
+            whitelistTerms: this.config.antislop?.whitelistTerms,
+            footerPatterns: this.config.corpus?.footerPatterns,
+          });
+          const formatted = formatForChannel({
+            channel: "x",
+            rawText: topEdited.text,
+            profile,
+          });
+          const report = await evaluateDraftQuality({
+            store: evalStore,
+            config: this.config,
+            styleId: targetStyleId!,
+            draftText: formatted.rawText,
+            channel: "x",
+            lang: item.lang,
+            profile,
+            excludeContextText: item.spark,
+            excludeDocumentIds: [item.id],
+            runLineup: false,
+          });
+          report.criticSameFamily = roles.criticSameFamily;
+          report.criticStatus = criticLoop.status;
+          report.criticRounds = criticLoop.rounds;
+          report.criticRemainingIssues = criticLoop.remainingIssues;
+          return { text: formatted.rawText, report };
+        },
+      });
+    } finally {
+      if (ownsStore) {
+        evalStore.close();
+      }
+    }
+  }
+
+  /**
+   * M4 replywright thin wrapper: draft an approval-gated X reply (no auto-posting).
+   */
+  async draftReply(req: ReplyDraftRequest): Promise<ReplyDraftResponse> {
+    this.store.requireStyle(req.styleId);
+    const crossCheck = validateCrossFamilyRoles(this.config, {
+      checkCritic: true,
+      checkJudge: Boolean(req.verify),
+      failClosed: Boolean(req.verify),
+      allowSameFamily: req.allowSameFamily,
+    });
+    const profile = await getOrBuildProfile(this.store, this.llm, req.styleId);
+    const lang = detectLang(req.sourcePost, resolvePrimaryLang(profile, "x", req.sourcePost));
+    const channelSpec = getChannelSpec("x");
+    const roles = resolveEffectiveRoles(this.config);
+    const compiledWriter = this.store.getCompiledArtifact(req.styleId, "writer", roles.writer.model);
+    const compiledCritic = this.store.getCompiledArtifact(req.styleId, "critic", roles.critic.model);
+    const retrieval = this.createRetrieval();
+    const exemplarLimit = getExemplarCountForConfidence(profile.provenance.confidence);
+
+    const brief: MasterBrief = {
+      thesis: req.angleHint ?? `Concise builder reply reacting to ${req.sourceAuthor ?? "source post"}`,
+      targetAudience: "X builders and engineers",
+      keyEvidence: [req.sourcePost, ...(req.watchContext ? [req.watchContext] : [])],
+      stance: req.angleHint ?? "Grounded practitioner response adding one concrete observation",
+      constraints: [
+        "Target 15-45 words (~<=280 weighted chars) for a tight X reply.",
+        "Include at least one concrete noun, tool, metric, or mechanism.",
+        "NEVER restate or summarize the source post.",
+        "Never use banned openers, hashtags spam, or aphoristic codas.",
+      ],
+      concreteFacts: req.watchContext ? [req.watchContext] : [],
+      primaryQuotes: [
+        `${req.sourceAuthor ? `${req.sourceAuthor}: ` : ""}"${req.sourcePost.slice(0, 400)}"`,
+      ],
+      artifacts: [],
+    };
+
+    const replyLengthRange = { min: 15, target: 30, max: 45 };
+    const exemplars = await retrieval.search({
+      styleId: req.styleId,
+      query: `${req.sourcePost.slice(0, 300)} ${req.angleHint ?? ""}`,
+      lang,
+      channel: "x",
+      limit: exemplarLimit,
+      maxTokenBudget: 2000,
+      targetLength: replyLengthRange.target,
+    });
+
+    const drafted = await runWriter({
+      llm: this.llm,
+      input: {
+        brief,
+        profile,
+        exemplars,
+        channelSpec,
+        targetLengthRange: replyLengthRange,
+      },
+      lang,
+      compiled: compiledWriter,
+    });
+
+    const criticLoop = await runCriticRevisionLoop({
+      llm: this.llm,
+      draftText: drafted.rawText,
+      brief,
+      profile,
+      channelSpec,
+      lang,
+      compiledWriter,
+      compiledCritic,
+      maxRevisions: this.config.limits.maxCriticRevisions,
+    });
+
+    const topEdited = await runTopEditor({
+      llm: this.llm,
+      text: criticLoop.text,
+      lang,
+      channel: "x",
+      profile,
+      whitelistTerms: this.config.antislop?.whitelistTerms,
+      footerPatterns: this.config.corpus?.footerPatterns,
+    });
+
+    const formatted = formatForChannel({
+      channel: "x",
+      rawText: topEdited.text,
+      profile,
+    });
+
+    const report = await evaluateDraftQuality({
+      store: this.store,
+      llm: this.llm,
+      config: this.config,
+      styleId: req.styleId,
+      draftText: formatted.rawText,
+      channel: "x",
+      lang,
+      profile,
+      excludeContextText: req.sourcePost,
+      runLineup: Boolean(req.verify),
+      runRubric: Boolean(req.verify),
+      shuffles: req.verify ? 1 : undefined,
+    });
+    report.criticSameFamily = roles.criticSameFamily;
+    report.criticStatus = criticLoop.status;
+    report.criticRounds = criticLoop.rounds;
+    report.criticRemainingIssues = criticLoop.remainingIssues;
+    report.rolesUsed = {
+      writer: {
+        provider: roles.writer.provider,
+        model: roles.writer.model,
+        family: roles.writer.resolvedFamily,
+      },
+      critic: {
+        provider: roles.critic.provider,
+        model: roles.critic.model,
+        family: roles.critic.resolvedFamily,
+      },
+      judge: {
+        provider: roles.judge.provider,
+        model: roles.judge.model,
+        family: roles.judge.resolvedFamily,
+      },
+    };
+    report.warnings.push(...crossCheck.warnings, ...topEdited.warnings, ...formatted.warnings);
+    if (criticLoop.status === "SKIP") {
+      report.warnings.push(
+        `Critic revision cap (${criticLoop.rounds}) reached; status=SKIP with remaining issues: ${criticLoop.remainingIssues.join("; ")}`,
+      );
+    }
+
+    const totalUsage = addTokenUsage(addTokenUsage(drafted.usage, criticLoop.usage), topEdited.usage);
+    const saved = this.store.saveDraft({
+      styleId: req.styleId,
+      kind: "generate",
+      channel: "x",
+      attempt: criticLoop.rounds + 1,
+      formatted,
+      report,
+      tokenUsage: totalUsage,
+    });
+
+    const units = measureTextUnits(formatted.rawText);
+    const wordCount = lang === "zh" ? units.zhEquivalentUnits : units.latinWords;
+
+    return {
+      status: criticLoop.status === "SKIP" ? "skipped" : "pending_approval",
+      approvalRequired: true,
+      autoPosted: false,
+      draftId: saved.id,
+      replyText: formatted.rawText,
+      wordCount,
+      criticStatus: criticLoop.status,
+      criticRounds: criticLoop.rounds,
+      remainingIssues: criticLoop.remainingIssues,
+      report,
+    };
   }
 }
 

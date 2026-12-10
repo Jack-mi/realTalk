@@ -116,7 +116,7 @@ describe("HttpLlmClient (openai / google-gemini / openrouter) & network ingestor
         );
       },
     });
-    const gmText = await geminiClient.generateText({ role: "writer", system: "s", prompt: "p" });
+      const gmText = await geminiClient.generateText({ role: "writer", system: "s", prompt: "p" });
     expect(gmText.text).toBe("gemini reply");
     const gmEmb = await geminiClient.embed(["hello"]);
     expect(gmEmb[0]).toEqual([0.5, 0.5, 0.5, 0.5]);
@@ -125,6 +125,46 @@ describe("HttpLlmClient (openai / google-gemini / openrouter) & network ingestor
     expect(usage.totalCalls).toBe(2);
     expect(usage.estimatedCostUsd).toBeGreaterThan(0);
     store.close();
+  });
+
+  it("auto-falls back to /v1/responses when openai-compatible gateway rejects /chat/completions with input is required", async () => {
+    const cfg = makeConfig("openai");
+    cfg.providers.p!.baseUrl = "http://127.0.0.1:8790/v1";
+    cfg.roles.writer = { provider: "p", model: "friday/gemini-4-neon" };
+    const hitUrls: string[] = [];
+
+    const client = new HttpLlmClient(cfg, {
+      env: { TEST_API_KEY: "local" },
+      fetchImpl: async (input) => {
+        const url = String(input);
+        hitUrls.push(url);
+        if (url.endsWith("/chat/completions")) {
+          return new Response(
+            JSON.stringify({ error: { message: "input is required", type: "invalid_request_error" } }),
+            { status: 400 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            output: [{ content: [{ text: '{"ok":true}' }] }],
+            usage: { input_tokens: 15, output_tokens: 5 },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const res = await client.generateObject<{ ok: boolean }>({
+      role: "writer",
+      system: "sys",
+      prompt: "hi",
+    });
+    expect(res.data.ok).toBe(true);
+    expect(res.family).toBe("google");
+    expect(hitUrls).toEqual([
+      "http://127.0.0.1:8790/v1/chat/completions",
+      "http://127.0.0.1:8790/v1/responses",
+    ]);
   });
 
   it("retries 3 times on HTTP 429 and throws LLM_RATE_LIMITED", async () => {

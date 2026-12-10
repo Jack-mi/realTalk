@@ -1,0 +1,51 @@
+# realTalk · todo.md
+
+> 创建于 2026-12-09（Asia/Shanghai）。此前项目里**没有** todo.md（已在 `~/` 下搜索确认），所以这是新建的，没有旧文件可备份。
+> 项目历史文档在 `docs/`（架构 `00–10`、`distill-mvp-*.md`、`update-plan.md`）；其中 `docs/distill-mvp-handoff.md` 是 2026-12-06 的**已归档历史快照**，不要按它操作。
+> **完整的任务背景、硬性规定、环境、结果历史、风险、下一步、协作习惯、记忆和给新 bot 的第一条消息都在 [`HANDOFF.md`](./HANDOFF.md)。新 bot 先读它。**
+
+## 当前状态：STOPPED（2026-12-10 10:07，Miller："停"，后续交接给别的 bot）
+
+没有 Miller 的明确同意，不要启动任何新一轮。v6.1（`~/realtalk-corpus/run_sample/per_kind_v1/v6_1/`）刚开工就被叫停，里面若有文件均为半成品，不可当结果用。
+
+## 一眼看懂
+
+- 目标：@Miller_coder X 冷启动 + realTalk 拟人化发帖；验收 foolScore = 1 − 被抓率 ≥ 0.5（5 选 1，随机 20%）。
+- 已证明：蒸馏有效（baseline 被抓 85.6% → distilled 52.2%）；v3 原创 200 次 foolScore 0.69。
+- 2026-12-10 夜跑：900 次 v3 lineup 全部判完（Kimi 判卷），被抓 216/900 = 24.0%；original 40.3%，quote 33.3%，reply 7.2%。
+- **主要短板是 original**（见下方 v6 A/B）。reply 基本抓不出来；quote 缺新 base。
+- 禁令摘要：只英文；不发送任何内容；不动 GPU/微调；不采集 codexwright；不改源码，只写 `~/realtalk-corpus/`；不读 `CATPAW_API_KEY`；不删结果；不改 config；主 judge 保持停止；生成帖绝不 @ 任何人；catpaw-ide 渠道严格禁用。
+
+## 模型配置（Miller 2026-12-10 定）
+
+- writer：`catpaw-cli/gemini-4-neon`，reasoning effort **high**（定死）。
+- judge：并行、effort **low**。主裁判 `catpaw-cli/gemini-4-hydrogen`；另有 `catpaw-cli/kimi-k3.1-pro`、`friday/gpt-6.1-sol`（Friday 127.0.0.1:7878，必须用全名，裸名 `gpt-6.1-sol` 会被映射成 glm-5.3-flash，每次核对返回模型）。
+- MiniMax-M4 **不再作为 judge**（v6 A/B 中与其他裁判方向相反、单次成本最高）。
+- DeepSeek V4.1 Flash 只在禁用的 catpaw-ide 上，不用。
+
+## 2026-12-10 已完成
+
+- [x] stage-1 r6 quote 小批量（5 base / 15 trial，`run_sample/per_kind_v1/stage1_r6/`）：MiniMax 0/15，Hydrogen 2/10，GPT 3/15；quote train 池已耗尽。
+- [x] 900 次 v3 lineup 判卷完成：`run_sample/v3q_full/v3q_results.jsonl`（每条含 reason + tells{dimension,quote,why,severity}）。
+- [x] Kimi 反馈系统梳理（Hydrogen high）：`run_sample/per_kind_v1/feedback_synth_v3q/final_notes_zh.md`。14 类破绽，前四：多段起承转合模板（99 被抓行）、抽象黑话（79）、营销话术（74）、短帖句末句号（73）；结构类可规则修，语义类（言之无物）需素材落地。
+- [x] v6 三层（代码检查 + prompt 软约束 + 素材包）A/B vs v5：`run_sample/per_kind_v1/v6/`。9 base（original 4、reply 4、quote 1），27 trial/裁判：
+  - Hydrogen 8/27 → 5/27（original 67% → 42%，2 好 0 差）
+  - Kimi 11/27 → 11/27（持平）
+  - GPT-6.1-sol 13/27 → 11/27（reply 3/12 → 1/12，original 持平）
+  - MiniMax 9/27 → 12/27（已弃用）
+  - 结论：方向对但不显著；v6 输出与 v5 多为改写，检查只命中 4/54。**未并入 realTalk。**
+
+## TODO（等 Miller 的 go）
+
+- [ ] S0 v6.1（重点 original）：素材包改为必须使用 1–2 个具体点并代码校验；检查词表加入抽象黑话；离线回放 v6 的 54 个 variant 看命中数。针对 original 被抓理由定改动。
+- [ ] S1 补新 base：每类 ≥10（original 优先 10 个），排除所有用过的 lineup 人类帖和 900 集；quote 供给是瓶颈。brief 用 `catpaw-cli/gemini-4-neon`，已有 MasterBrief 则复用。
+- [ ] S2 配对 A/B v6.1 vs v5：每类 5–10 base × 3 shuffle，三裁判并行；门槛：Hydrogen 上 ≥2/3 配对 base 变好，且 Kimi、GPT 不反向。先报 original。
+- [ ] S3 200 次摸底：S2 过关且 Miller 同意后；门槛 foolScore ≥0.5 且两个独立裁判达标。约 1–2M tokens。
+- [ ] S4 900：S3 过关且 Miller 再次明确同意。约 4–9M tokens。
+- [ ] 通过后才考虑规则并回 realTalk 正式流程。
+
+## 待 Miller 决定的遗留项
+
+- 主 judge（`run_sample/status.json` 停在 200/900，旧草稿）：保持停止。
+- keepawake 遗留物（ARI-6）：未经同意不要删。
+- Mac 电源：已按授权设 `pmset -c sleep 0`（接电源不睡眠）。

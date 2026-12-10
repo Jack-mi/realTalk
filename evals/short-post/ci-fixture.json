@@ -1,0 +1,147 @@
+{
+  "version": "1.0.0",
+  "name": "short-post-ci-synthetic",
+  "description": "Original synthetic builder short-post fixture for offline deterministic CI & unit regression checks (zero external X scrapes).",
+  "thresholds": {
+    "minFoolScore": 0.5,
+    "maxAvgSlopPer1k": 0.0,
+    "maxAvgSlopScore": 15.0,
+    "maxAvgStylometricDistance": 1.8
+  },
+  "styleSamples": [
+    {
+      "id": "ci_tr_1",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "train",
+      "text": "Swapped sqlite-vec for a plain flat float32 scan on 14k chunks and query time dropped from 42ms to 3.1ms. Sometimes brute force wins."
+    },
+    {
+      "id": "ci_tr_2",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "train",
+      "text": "Spent two hours chasing a 500ms tail spike in node:fetch only to find undici waiting on chunked keep-alive. node:http fixed it in 40 lines."
+    },
+    {
+      "id": "ci_tr_3",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "train",
+      "text": "Weird finding: capping critic revisions at 2 rounds then skipping noisy drafts raised our clean send-as-is rate from 48% to 74%."
+    },
+    {
+      "id": "ci_tr_4",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "train",
+      "text": "Running the same model family as both writer and judge inflated our blind lineup score by +0.35. Cross-family judges catch phrasing tells immediately."
+    },
+    {
+      "id": "ci_tr_5",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "train",
+      "text": "Zero-shot prompts keep sneaking three-line symmetry and 'More tools should work like this' codas into short replies. Deterministic lint catches half of them before LLM review."
+    },
+    {
+      "id": "ci_tr_6",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "train",
+      "text": "Logged 120 X replies last week: everything over 55 words felt like a mini-essay. Keeping replies in the 18-38 word band sounds much closer to how people actually type."
+    },
+    {
+      "id": "ci_tr_7",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "train",
+      "text": "JSON fence stripping broke every post containing a ```bash snippet until we restricted unwrapping to full-message envelopes."
+    },
+    {
+      "id": "ci_tr_8",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "train",
+      "text": "Held-out A/A sanity checks are underrated: if real posts score <0.80 against each other, your formatting normalizer is leaking scraping artifacts."
+    },
+    {
+      "id": "ci_ho_1",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "held_out",
+      "text": "Moved our eval seed to a fixed Mulberry32 PRNG today; lineup variance between PR runs finally disappeared."
+    },
+    {
+      "id": "ci_ho_2",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "held_out",
+      "text": "Tested 4-bit KV cache quantization on a 32k context window: memory dropped 3.2x, throughput up 1.7x, no perplexity regression on code retrieval."
+    },
+    {
+      "id": "ci_ho_3",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "held_out",
+      "text": "Why do so many prompt templates still wrap single tweets in bullet lists? Plain two-sentence blocks beat listicles on every human eval."
+    },
+    {
+      "id": "ci_ho_4",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "held_out",
+      "text": "Added a 100-char floor to X corpus ingestion; stripping 4-word reaction tweets cleaned up our sentence-length variance overnight."
+    }
+  ],
+  "evalItems": [
+    {
+      "id": "ci_ev_1",
+      "groupId": "ci_grp_1",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "eval",
+      "spark": "Replacing vector index with flat scan for 14k chunks cut search latency from 42ms to 3ms",
+      "humanText": "Ditched the HNSW index for a plain float32 scan on 14k rows and latency dropped from 42ms to 3ms. RAM footprint shrank too.",
+      "aiDistractors": [
+        "Here's the thing: in today's fast-paced world, replacing complex indexes is a game-changer. More tools should work like this."
+      ]
+    },
+    {
+      "id": "ci_ev_2",
+      "groupId": "ci_grp_2",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "eval",
+      "spark": "Cross-family critic in the drafting loop catches AI phrasing tells missed by self-critique",
+      "humanText": "Self-critique on the same model family misses half its own phrasing habits; wiring a separate model family into the critic slot fixed that immediately.",
+      "aiDistractors": [
+        "It's not just about writing better drafts, it's about unlocking synergistic cross-family alignment."
+      ]
+    },
+    {
+      "id": "ci_ev_3",
+      "groupId": "ci_grp_3",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "eval",
+      "spark": "Capping critic span revisions at 2 rounds avoids over-polishing short posts",
+      "humanText": "Anything past 2 critic revision rounds turns a punchy 25-word take into bland corporate mush. Better to cap at 2 and skip.",
+      "aiDistractors": [
+        "Let's dive in: capping iterations is a new paradigm of editorial discipline."
+      ]
+    },
+    {
+      "id": "ci_ev_4",
+      "groupId": "ci_grp_4",
+      "author": "@builder_ci",
+      "lang": "en",
+      "split": "eval",
+      "spark": "Fixed PRNG seed makes Blind Lineup evaluation reproducible across CI runs",
+      "humanText": "Pinned Blind Lineup shuffles to a Mulberry32 seed so PR checks stop flaking on random slot order.",
+      "aiDistractors": [
+        "Roughly 99% of eval suites ignore randomness. This changes everything."
+      ]
+    }
+  ]
+}

@@ -452,31 +452,123 @@ export class HttpLlmClient implements LlmClient {
 
       const headers = this.buildBearerHeaders(provider.type, apiKey);
 
-      const json = await this.fetchJsonWithRetry<{
-        choices?: Array<{ message?: { content?: string } }>;
-        usage?: { prompt_tokens?: number; completion_tokens?: number };
-      }>((signal) =>
-        this.doFetch(`${baseUrl}/chat/completions`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-          signal,
-        }),
-      );
-      const text = json.choices?.[0]?.message?.content ?? "";
-      const usage: TokenUsage = {
-        input:
-          json.usage?.prompt_tokens ?? Math.ceil((params.system.length + params.prompt.length) / 4),
-        output: json.usage?.completion_tokens ?? Math.ceil(text.length / 4),
+      const extractResponsesText = (respJson: {
+        output_text?: string;
+        output?: Array<{ content?: Array<{ text?: string }> }>;
+      }): string => {
+        if (typeof respJson.output_text === "string" && respJson.output_text.length > 0) {
+          return respJson.output_text;
+        }
+        const parts: string[] = [];
+        for (const item of respJson.output ?? []) {
+          for (const c of item.content ?? []) {
+            if (typeof c.text === "string") parts.push(c.text);
+          }
+        }
+        return parts.join("");
       };
-      this.recordUsage(binding.provider, binding.model, usage);
-      return {
-        data: text,
-        text,
-        model: binding.model,
-        family,
-        usage,
+
+      const callResponsesApi = async (includeTemp = true): Promise<LlmResult<string>> => {
+        const inputPrompt =
+          expectJson && !/\bjson\b/i.test(params.prompt)
+            ? `${params.prompt}\n\nRespond with a valid JSON object.`
+            : params.prompt;
+        const respBody: Record<string, unknown> = {
+          model: binding.model,
+          instructions: params.system,
+          input: inputPrompt,
+        };
+        if (includeTemp) {
+          respBody.temperature = temperature;
+        }
+        if (binding.maxTokens) {
+          respBody.max_output_tokens = binding.maxTokens;
+        }
+        if (binding.reasoningEffort) {
+          respBody.reasoning = { effort: binding.reasoningEffort };
+        }
+        if (expectJson) {
+          respBody.text = { format: { type: "json_object" } };
+        }
+        let respJson: {
+          output_text?: string;
+          output?: Array<{ content?: Array<{ text?: string }> }>;
+          usage?: { input_tokens?: number; output_tokens?: number };
+        };
+        try {
+          respJson = await this.fetchJsonWithRetry((signal) =>
+            this.doFetch(`${baseUrl}/responses`, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(respBody),
+              signal,
+            }),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (includeTemp && msg.includes("LLM HTTP 400") && msg.includes("temperature")) {
+            return callResponsesApi(false);
+          }
+          throw err;
+        }
+        const text = extractResponsesText(respJson);
+        const usage: TokenUsage = {
+          input:
+            respJson.usage?.input_tokens ??
+            Math.ceil((params.system.length + params.prompt.length) / 4),
+          output: respJson.usage?.output_tokens ?? Math.ceil(text.length / 4),
+        };
+        this.recordUsage(binding.provider, binding.model, usage);
+        return {
+          data: text,
+          text,
+          model: binding.model,
+          family,
+          usage,
+        };
       };
+
+      if (binding.apiMode === "responses") {
+        return callResponsesApi();
+      }
+
+      try {
+        const json = await this.fetchJsonWithRetry<{
+          choices?: Array<{ message?: { content?: string } }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number };
+        }>((signal) =>
+          this.doFetch(`${baseUrl}/chat/completions`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal,
+          }),
+        );
+        const text = json.choices?.[0]?.message?.content ?? "";
+        const usage: TokenUsage = {
+          input:
+            json.usage?.prompt_tokens ??
+            Math.ceil((params.system.length + params.prompt.length) / 4),
+          output: json.usage?.completion_tokens ?? Math.ceil(text.length / 4),
+        };
+        this.recordUsage(binding.provider, binding.model, usage);
+        return {
+          data: text,
+          text,
+          model: binding.model,
+          family,
+          usage,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          msg.includes("LLM HTTP 400") &&
+          (msg.includes("input is required") || msg.includes("Responses API"))
+        ) {
+          return callResponsesApi();
+        }
+        throw err;
+      }
     }
 
     // google-gemini
@@ -580,6 +672,7 @@ export class MockLlmClient implements LlmClient {
     this.responder = options.responder;
     this.roleFamilies = {
       writer: options.roleFamilies?.writer ?? { model: "claude-sonnet-4-5", family: "anthropic" },
+      critic: options.roleFamilies?.critic ?? { model: "gemini-2.5-pro", family: "google" },
       fast: options.roleFamilies?.fast ?? { model: "claude-haiku-4-5", family: "anthropic" },
       judge: options.roleFamilies?.judge ?? { model: "gemini-2.5-pro", family: "google" },
       judgeSecondary: options.roleFamilies?.judgeSecondary ?? {

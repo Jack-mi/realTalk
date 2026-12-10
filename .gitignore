@@ -8,6 +8,7 @@ build/
 
 # Local data & SQLite
 .realtalk/
+evals/short-post/private/
 *.db
 *.db-shm
 *.db-wal

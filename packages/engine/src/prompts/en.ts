@@ -114,9 +114,14 @@ export const EN_PROMPT_TRACK: PromptTrack = {
       "- Match the measured targets (post length range, paragraphs per post, sentence length, punctuation, contractions, pronouns). If the author writes 1-2 dense continuous paragraphs, NEVER break the post into 5-10 one-sentence micro-paragraphs.",
       "- Never use generic AI scaffolding ('Let's dive in', 'Here's the thing', 'It's worth noting', 'In conclusion', 'That said', 'Sure, ... Still, ...', 'Beyond X, ...', 'And it's not just X'), negative parallelism ('X, not Y' / 'Almost none of X is Y - it's all Z'), devrel/VC buzzwords ('AI-native', 'more ergonomic', 'design friction points'), or consulting-deck layouts.",
       "- When MASTER BRIEF contains primaryQuotes, let the quoted source stand and add only concise, non-redundant context — never paraphrase the quote back in multiple op-ed paragraphs.",
+      channelSpec.channel === "x"
+        ? "- X SHORT-POST DISCIPLINE: anchor on at least one concrete noun, tool, artifact, or grounded number from MASTER BRIEF; NEVER restate the target/quoted post back; NEVER use encyclopedic appositives ('X, a new mode of...'), mirrored fake percentages ('99% vs 99.9%'), 'In the 90s... In 2025' / 'Cursor for X' analogies, bland chronological prefaces ('I have been building...'), symmetrical 3-line triads, or circular recap codas ('More products should work like this')."
+        : "",
       "- For channel x, never use bullet lists (use natural prose sentences/paragraphs).",
       'Return JSON: { "rawText": string, "titleOptions"?: string[], "subtitleOrDigest"?: string }.',
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
   },
 
   buildWriterLengthInstruction({ targetLengthRange, targetLength }) {
@@ -199,9 +204,12 @@ export const EN_PROMPT_TRACK: PromptTrack = {
       "4. Enforce the author's real paragraph-block density from STYLE GUIDE: if the author writes 1-2 dense multi-sentence blocks (median paragraphs <= 2), merge fragmented 1-2 sentence micro-paragraphs into continuous, natural prose blocks.",
       "5. Eliminate third-person self-reference ('the author', 'the claim is') and restore the author's natural first-person cadence; when quoting another person (primaryQuotes), cut redundant op-ed paraphrase and keep only brief, concrete commentary.",
       "6. Respect MasterBrief factual boundaries — use canonical project/plugin names and artifacts from the brief verbatim, tighten and reshape, never invent new facts.",
+      channelSpec.channel === "x"
+        ? "7. X SHORT-POST SURGERY: flag and cut any restated source-post premise, encyclopedic appositive ('is a new mode of...'), decade/product analogy template ('In the 90s... In 2025', 'Cursor for X'), ungrounded mirrored percentages, bland status opener, symmetrical 3-beat triad, or aphoristic wrap-up coda. Populate flaggedSpans with exact quotes for targeted span-only revision when issues remain."
+        : "",
       compiled ? `Compiled Critic Guidance:\n${compiled.instruction}` : "",
       `Language: en. Channel: ${channelSpec.channel}.`,
-      'Return JSON: { "issues": string[], "revisedDraft": string }.',
+      'Return JSON: { "issues": string[], "flaggedSpans"?: [{ "quote": string, "issue": string, "instruction"?: string }], "revisedDraft": string }.',
     ]
       .filter(Boolean)
       .join("\n");

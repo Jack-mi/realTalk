@@ -1,4 +1,6 @@
-import { getChannelSpec, getDefaultConfig } from "@realtalk/core";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { getChannelSpec, getDefaultConfig, type ShortPostFixture } from "@realtalk/core";
 import { describe, expect, it } from "vitest";
 import {
   computeFoolScore,
@@ -979,6 +981,240 @@ describe("multi-agent state machine, personalize fidelity, top-editor & eval", (
     expect(criticCall?.system).toContain("中文正式文书审稿专家");
     expect(judgeCall?.system).toContain("formal_doc");
     expect(rubricCall?.system).toContain("正式文书编辑 Rubric 评审");
+
+    store.close();
+  });
+
+  it("routes EditorialCritic to role='critic' on normal write without --verify, caps span revisions at 2 (SKIP), and enforces minChars on X ingest", async () => {
+    const store = new RealTalkStore(":memory:");
+    await seedBloggerCorpus(store, "xstyle", 16);
+
+    // 1. minChars filters short tweets cleanly
+    await expect(
+      ingestSamples(
+        store,
+        "xstyle",
+        [{ kind: "text", title: "tiny-x", channel: "x", content: "Tested latency drop in prod today." }],
+        { minChars: 100 },
+      ),
+    ).rejects.toMatchObject({ code: "PROSE_GATE_REJECTED" });
+
+    // 2. Critic resolves after 1 span-revision round (REVISED)
+    let criticCalls = 0;
+    const revisingLlm = new MockLlmClient({
+      roleFamilies: {
+        writer: { model: "gemini-4-neon", family: "google" },
+        critic: { model: "gpt-6.1-sol", family: "openai" },
+        judge: { model: "kimi-k3.1-pro", family: "moonshot" },
+      },
+      responder: ({ kind, system }) => {
+        if (kind === "object" && system.includes("computational stylistician")) {
+          return {
+            voice: {
+              formal_casual: 7,
+              technical_accessible: 5,
+              serious_playful: 5,
+              concise_elaborate: 4,
+              reserved_expressive: 6,
+            },
+            lexicon: { signature: ["说白了"], preferred: ["实测"], avoid: [] },
+            templates: { hooks: [], transitions: [], closers: [], argumentMoves: [] },
+            styleGuideMarkdown: "# X Guide",
+          };
+        }
+        if (kind === "object" && system.includes("channel-specific hooks")) {
+          return { hooks: [], closers: [], toneNotes: "短平快" };
+        }
+        if (kind === "object" && system.includes("Interviewer")) {
+          return {
+            sufficient: true,
+            brief: {
+              thesis: "用 float32 扁平扫描把 14k 分块检索从 42ms 压到 3ms",
+              targetAudience: "AI 工程师",
+              keyEvidence: ["14k 分块", "42ms -> 3ms"],
+              stance: "小规模直接暴力扫描更快",
+              constraints: [],
+            },
+            questions: [],
+          };
+        }
+        if (kind === "object" && system.includes("Writer agent")) {
+          return {
+            rawText:
+              "我们在 14k 分块上把 HNSW 换成普通 float32 暴力扫描，检索延迟直接从 42ms 降到了 3ms，内存还省了一半。",
+          };
+        }
+        if (kind === "object" && system.includes("EditorialCritic")) {
+          criticCalls += 1;
+          if (criticCalls === 1) {
+            return {
+              issues: ["首句缺少具体硬件上下文"],
+              flaggedSpans: [{ quote: "我们在 14k 分块上", issue: "补一句测试环境" }],
+              revisedDraft:
+                "我们在 14k 分块上把 HNSW 换成普通 float32 暴力扫描，检索延迟直接从 42ms 降到了 3ms，内存还省了一半。",
+            };
+          }
+          return {
+            issues: [],
+            revisedDraft:
+              "我们在 14k 分块上把 HNSW 换成普通 float32 暴力扫描，检索延迟直接从 42ms 降到了 3ms，内存还省了一半。",
+          };
+        }
+        return "ok";
+      },
+    });
+
+    const config = getDefaultConfig("/tmp/rt-critic-test");
+    config.roles = {
+      writer: { provider: "mock", model: "gemini-4-neon" },
+      critic: { provider: "mock", model: "gpt-6.1-sol" },
+      judge: { provider: "mock", model: "kimi-k3.1-pro" },
+    };
+    const engine = new RealTalkEngine(store, revisingLlm, config);
+    const res = await engine.generate({
+      prompt: "写一条短推：14k chunks float32 暴力扫描",
+      styleId: "xstyle",
+      channels: ["x"],
+      mode: "instant",
+      verify: false,
+    });
+    expect(res.status).toBe("complete");
+    if (res.status !== "complete") throw new Error("expected complete");
+    const draft = res.drafts[0]!;
+    expect(draft.report.criticStatus).toBe("REVISED");
+    expect(draft.report.criticRounds).toBe(1);
+    expect(draft.report.rolesUsed?.writer?.family).toBe("google");
+    expect(draft.report.rolesUsed?.critic?.family).toBe("openai");
+    expect(revisingLlm.calls.some((c) => c.role === "critic")).toBe(true);
+    expect(
+      revisingLlm.calls.some((c) => c.role === "writer" && c.system.includes("span-only") || c.system.includes("局部定向修订")),
+    ).toBe(true);
+
+    // 3. Always-failing critic hits max 2 rounds -> SKIP
+    const alwaysFailLlm = new MockLlmClient({
+      responder: ({ kind, system }) => {
+        if (kind === "object" && system.includes("Interviewer")) {
+          return {
+            sufficient: true,
+            brief: {
+              thesis: "测试 Critic 上限 SKIP",
+              targetAudience: "工程师",
+              keyEvidence: ["2 rounds cap"],
+              stance: "工程实测",
+              constraints: [],
+            },
+            questions: [],
+          };
+        }
+        if (kind === "object" && system.includes("Writer agent")) {
+          return { rawText: "实测 capped 2 轮修订后直接返回 SKIP。" };
+        }
+        if (kind === "object" && system.includes("EditorialCritic")) {
+          return {
+            issues: ["仍然过于概括"],
+            flaggedSpans: [{ quote: "仍然", issue: "继续改" }],
+            revisedDraft: "实测 capped 2 轮修订后直接返回 SKIP。",
+          };
+        }
+        return "ok";
+      },
+    });
+    const engine2 = new RealTalkEngine(store, alwaysFailLlm, config);
+    const skipReply = await engine2.draftReply({
+      sourcePost: "Why cap critic revisions at 2?",
+      sourceAuthor: "@builder",
+      styleId: "xstyle",
+    });
+    expect(skipReply.status).toBe("skipped");
+    expect(skipReply.approvalRequired).toBe(true);
+    expect(skipReply.autoPosted).toBe(false);
+    expect(skipReply.criticStatus).toBe("SKIP");
+    expect(skipReply.criticRounds).toBe(2);
+
+    store.close();
+  });
+
+  it("runs committed short-post benchmark fixture deterministically with seeded Blind Lineup", async () => {
+    const fixturePath = resolve(__dirname, "../../../evals/short-post/ci-fixture.json");
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as ShortPostFixture;
+
+    const store = new RealTalkStore(":memory:");
+    const config = getDefaultConfig("/tmp/rt-short-post-test");
+    config.roles = {
+      writer: { provider: "mock", model: "gemini-4-neon" },
+      critic: { provider: "mock", model: "gpt-6.1-sol" },
+      judge: { provider: "mock", model: "kimi-k3.1-pro" },
+    };
+    const llm = new MockLlmClient({
+      roleFamilies: {
+        writer: { model: "gemini-4-neon", family: "google" },
+        critic: { model: "gpt-6.1-sol", family: "openai" },
+        judge: { model: "kimi-k3.1-pro", family: "moonshot" },
+      },
+      responder: ({ kind, system }) => {
+        if (kind === "object" && system.includes("computational stylistician")) {
+          return {
+            voice: {
+              formal_casual: 7,
+              technical_accessible: 5,
+              serious_playful: 5,
+              concise_elaborate: 3,
+              reserved_expressive: 6,
+            },
+            lexicon: { signature: [], preferred: ["ms", "float32"], avoid: [] },
+            templates: { hooks: [], transitions: [], closers: [], argumentMoves: [] },
+            styleGuideMarkdown: "# Short Builder Style\nOne concrete artifact and real numbers.",
+          };
+        }
+        if (kind === "object" && system.includes("Writer agent")) {
+          return {
+            rawText:
+              "Swapped HNSW for a plain float32 scan on 14k chunks and latency dropped from 42ms to 3ms.",
+          };
+        }
+        if (kind === "object" && system.includes("EditorialCritic")) {
+          return {
+            issues: [],
+            revisedDraft:
+              "Swapped HNSW for a plain float32 scan on 14k chunks and latency dropped from 42ms to 3ms.",
+          };
+        }
+        if (kind === "object" && system.includes("forensic literary critic")) {
+          return { pickedIndex: 99, reason: "indistinguishable builder voice" };
+        }
+        if (kind === "object" && system.includes("rubric evaluator")) {
+          return {
+            voiceAuthenticity: 4.5,
+            argumentDepth: 4.5,
+            antiSlopCleanliness: 5.0,
+            channelFit: 4.5,
+            concreteSpecificity: 4.5,
+            openingHook: 4.0,
+            dimensionNotes: {},
+            topFixes: [],
+            notes: "Clean builder post.",
+          };
+        }
+        return "ok";
+      },
+    });
+
+    const engine = new RealTalkEngine(store, llm, config);
+    const report = await engine.runShortPostEval({
+      fixture,
+      seed: 42,
+      includeBaseline: true,
+      includeRubric: true,
+    });
+    expect(report.passed).toBe(true);
+    expect(report.itemCount).toBe(4);
+    expect(report.realTalkAvgFoolScore).toBe(1);
+    expect(report.avgSlopPer1k).toBe(0);
+    expect(report.avgSlopScore).toBe(0);
+    expect(report.avgRubricScore).toBeGreaterThan(4);
+    expect(report.rolesUsed.writer?.family).toBe("google");
+    expect(report.rolesUsed.critic?.family).toBe("openai");
+    expect(report.rolesUsed.judge?.family).toBe("moonshot");
 
     store.close();
   });

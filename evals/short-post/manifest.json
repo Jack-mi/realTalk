@@ -1,0 +1,588 @@
+{
+  "version": "1.0.0",
+  "name": "short-post-v5-manifest",
+  "license": "MIT",
+  "publicSeed": {
+    "dataset": "poseljacob/tweet-human-vs-ai-v5",
+    "evalFile": "human_vs_ai_eval_v5.jsonl",
+    "trainFile": "human_vs_ai_train_v5.jsonl",
+    "creatorAccount": "@jacob_posel",
+    "maxCreatorEvalRows": 5,
+    "note": "IDs and metadata only; run pnpm eval:short-post:hydrate to materialize private local text fixture."
+  },
+  "optionalReplyContextSeed": {
+    "repo": "cl-trier/TWON-NRP-X-Dataset",
+    "note": "No license in upstream repo; political domain. Do not auto-download unless terms are verified.",
+    "enabled": false
+  },
+  "entries": [
+    {
+      "id": "x_bcherny_2119873095129550880_hum",
+      "groupId": "x_bcherny_2119873095129550880",
+      "author": "@bcherny",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_bcherny_2116222842413142111_hum",
+      "groupId": "x_bcherny_2116222842413142111",
+      "author": "@bcherny",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_bcherny_2124961485801836573_hum",
+      "groupId": "x_bcherny_2124961485801836573",
+      "author": "@bcherny",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_bcherny_2125292098165612585_hum",
+      "groupId": "x_bcherny_2125292098165612585",
+      "author": "@bcherny",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_bcherny_2115491259381072269_hum",
+      "groupId": "x_bcherny_2115491259381072269",
+      "author": "@bcherny",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_bcherny_2117693181651542387_hum",
+      "groupId": "x_bcherny_2117693181651542387",
+      "author": "@bcherny",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_bcherny_2113333859907747871_hum",
+      "groupId": "x_bcherny_2113333859907747871",
+      "author": "@bcherny",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_garrytan_2116262167892852812_hum",
+      "groupId": "x_garrytan_2116262167892852812",
+      "author": "@garrytan",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_garrytan_2125580632814412155_hum",
+      "groupId": "x_garrytan_2125580632814412155",
+      "author": "@garrytan",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_garrytan_2125239920545366347_hum",
+      "groupId": "x_garrytan_2125239920545366347",
+      "author": "@garrytan",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_garrytan_2112527088372900215_hum",
+      "groupId": "x_garrytan_2112527088372900215",
+      "author": "@garrytan",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_garrytan_2112553922753864109_hum",
+      "groupId": "x_garrytan_2112553922753864109",
+      "author": "@garrytan",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_garrytan_2125592156027101584_hum",
+      "groupId": "x_garrytan_2125592156027101584",
+      "author": "@garrytan",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_garrytan_2117683423611670608_hum",
+      "groupId": "x_garrytan_2117683423611670608",
+      "author": "@garrytan",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_gergelyorosz_2125216728317567120_hum",
+      "groupId": "x_gergelyorosz_2125216728317567120",
+      "author": "@gergelyorosz",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_gergelyorosz_2107353047139545597_hum",
+      "groupId": "x_gergelyorosz_2107353047139545597",
+      "author": "@gergelyorosz",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_gergelyorosz_2107415774738399679_hum",
+      "groupId": "x_gergelyorosz_2107415774738399679",
+      "author": "@gergelyorosz",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_gergelyorosz_2123481629708468436_hum",
+      "groupId": "x_gergelyorosz_2123481629708468436",
+      "author": "@gergelyorosz",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_gergelyorosz_2123357855818354953_hum",
+      "groupId": "x_gergelyorosz_2123357855818354953",
+      "author": "@gergelyorosz",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "@jacob_posel_2119795957126598746_hum",
+      "groupId": "@jacob_posel_2119795957126598746",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2124249906005057688_hum",
+      "groupId": "fxt5_jacob_posel_2124249906005057688",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2126687721376952824_hum",
+      "groupId": "fxt5_jacob_posel_2126687721376952824",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2125331198612287866_hum",
+      "groupId": "fxt5_jacob_posel_2125331198612287866",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2126098708274069748_hum",
+      "groupId": "fxt5_jacob_posel_2126098708274069748",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "@jacob_posel_2118357334242025690_hum",
+      "groupId": "@jacob_posel_2118357334242025690",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "@jacob_posel_2117239657750561262_hum",
+      "groupId": "@jacob_posel_2117239657750561262",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2123780750277267811_hum",
+      "groupId": "fxt5_jacob_posel_2123780750277267811",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2124537822849950180_hum",
+      "groupId": "fxt5_jacob_posel_2124537822849950180",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2126386661462507710_hum",
+      "groupId": "fxt5_jacob_posel_2126386661462507710",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "@jacob_posel_2120515730839921118_hum",
+      "groupId": "@jacob_posel_2120515730839921118",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "@jacob_posel_2121331182088671666_hum",
+      "groupId": "@jacob_posel_2121331182088671666",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "@jacob_posel_2117278907200307659_hum",
+      "groupId": "@jacob_posel_2117278907200307659",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2125947923665920082_hum",
+      "groupId": "fxt5_jacob_posel_2125947923665920082",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2126754069683290481_hum",
+      "groupId": "fxt5_jacob_posel_2126754069683290481",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2123747069412147562_hum",
+      "groupId": "fxt5_jacob_posel_2123747069412147562",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_jacob_posel_2122435122091729097_hum",
+      "groupId": "fxt5_jacob_posel_2122435122091729097",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "@jacob_posel_2117596948064530648_hum",
+      "groupId": "@jacob_posel_2117596948064530648",
+      "author": "@jacob_posel",
+      "lang": "en",
+      "split": "creator_holdout",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_natolambert_2126677931283956203_hum",
+      "groupId": "x_natolambert_2126677931283956203",
+      "author": "@natolambert",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_natolambert_2126698887406641386_hum",
+      "groupId": "x_natolambert_2126698887406641386",
+      "author": "@natolambert",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_natolambert_2108954173316178231_hum",
+      "groupId": "x_natolambert_2108954173316178231",
+      "author": "@natolambert",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_natolambert_2127009476347568489_hum",
+      "groupId": "x_natolambert_2127009476347568489",
+      "author": "@natolambert",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_natolambert_2126390453113323783_hum",
+      "groupId": "x_natolambert_2126390453113323783",
+      "author": "@natolambert",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_natolambert_2126355708299952435_hum",
+      "groupId": "x_natolambert_2126355708299952435",
+      "author": "@natolambert",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_patrickc_2110724563181121704_hum",
+      "groupId": "x_patrickc_2110724563181121704",
+      "author": "@patrickc",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_patrickc_2100661305573085684_hum",
+      "groupId": "x_patrickc_2100661305573085684",
+      "author": "@patrickc",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_paulg_2108011311229747525_hum",
+      "groupId": "x_paulg_2108011311229747525",
+      "author": "@paulg",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_paulg_2115977741808157030_hum",
+      "groupId": "x_paulg_2115977741808157030",
+      "author": "@paulg",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_paulg_2126310099475956175_hum",
+      "groupId": "x_paulg_2126310099475956175",
+      "author": "@paulg",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_paulg_2126462588766527593_hum",
+      "groupId": "x_paulg_2126462588766527593",
+      "author": "@paulg",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_paulg_2125300446978101642_hum",
+      "groupId": "x_paulg_2125300446978101642",
+      "author": "@paulg",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_paulg_2126066121333715109_hum",
+      "groupId": "x_paulg_2126066121333715109",
+      "author": "@paulg",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_paulg_2126306994659496399_hum",
+      "groupId": "x_paulg_2126306994659496399",
+      "author": "@paulg",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_simonw_2115821668350435645_hum",
+      "groupId": "x_simonw_2115821668350435645",
+      "author": "@simonw",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_simonw_2108346075874734127_hum",
+      "groupId": "x_simonw_2108346075874734127",
+      "author": "@simonw",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_simonw_2122500307557265651_hum",
+      "groupId": "x_simonw_2122500307557265651",
+      "author": "@simonw",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_simonw_2113633667583287786_hum",
+      "groupId": "fxt5_simonw_2113633667583287786",
+      "author": "@simonw",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_simonw_2123305131206967571_hum",
+      "groupId": "fxt5_simonw_2123305131206967571",
+      "author": "@simonw",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_simonw_2125998873252605954_hum",
+      "groupId": "fxt5_simonw_2125998873252605954",
+      "author": "@simonw",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_steipete_2121009372470067544_hum",
+      "groupId": "x_steipete_2121009372470067544",
+      "author": "@steipete",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_steipete_2122463466304971068_hum",
+      "groupId": "x_steipete_2122463466304971068",
+      "author": "@steipete",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_steipete_2121058770767982997_hum",
+      "groupId": "x_steipete_2121058770767982997",
+      "author": "@steipete",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_steipete_2125654555262431248_hum",
+      "groupId": "x_steipete_2125654555262431248",
+      "author": "@steipete",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_steipete_2114879798434758905_hum",
+      "groupId": "x_steipete_2114879798434758905",
+      "author": "@steipete",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_steipete_2105720334821261330_hum",
+      "groupId": "x_steipete_2105720334821261330",
+      "author": "@steipete",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_swyx_2116305528330785190_hum",
+      "groupId": "fxt5_swyx_2116305528330785190",
+      "author": "@swyx",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_swyx_2126201671026180469_hum",
+      "groupId": "fxt5_swyx_2126201671026180469",
+      "author": "@swyx",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_swyx_2125969097276178943_hum",
+      "groupId": "fxt5_swyx_2125969097276178943",
+      "author": "@swyx",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_swyx_2126528882262348003_hum",
+      "groupId": "x_swyx_2126528882262348003",
+      "author": "@swyx",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "fxt5_swyx_2125627281230205435_hum",
+      "groupId": "fxt5_swyx_2125627281230205435",
+      "author": "@swyx",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_swyx_2126106139582677088_hum",
+      "groupId": "x_swyx_2126106139582677088",
+      "author": "@swyx",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    },
+    {
+      "id": "x_swyx_2126892227586863557_hum",
+      "groupId": "x_swyx_2126892227586863557",
+      "author": "@swyx",
+      "lang": "en",
+      "split": "eval",
+      "source": "poseljacob/tweet-human-vs-ai-v5"
+    }
+  ]
+}

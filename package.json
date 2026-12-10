@@ -11,6 +11,8 @@
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
+    "eval:short-post:hydrate": "node scripts/hydrate-short-post.mjs",
+    "eval:short-post": "node apps/cli/dist/index.js eval short-post --fixture evals/short-post/ci-fixture.json --seed 42 --mock",
     "lint": "biome check .",
     "lint:fix": "biome check --write ."
   },

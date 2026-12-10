@@ -184,6 +184,106 @@ export const BUILTIN_ANTISLOP_RULES: readonly AntiSlopRule[] = [
     severity: "warn",
     fix: { type: "punct", strategy: "emdash-to-comma-or-period" },
   },
+
+  // --- X short-post & reply lint rules (PostWeavers / x-engage / v5 tells) ---
+  {
+    id: "en-x-banned-openers",
+    tier: "structure",
+    lang: "en",
+    channels: ["x"],
+    kind: "regex",
+    pattern:
+      "^(?:Here's the thing|Unpopular opinion|Hot take|Let's talk about|Most people don't realize|Everyone is talking about|In 202\\d,|Roughly \\d+% of)\\b[: ,—-]*",
+    flags: "im",
+    maxPerDoc: 0,
+    severity: "block",
+    fix: {
+      type: "llm",
+      instruction:
+        "Delete the generic X hook/opener and start directly with a concrete observation, artifact, or firsthand claim.",
+    },
+  },
+  {
+    id: "en-x-ai-coda",
+    tier: "structure",
+    lang: "en",
+    channels: ["x"],
+    kind: "regex",
+    pattern:
+      "(?:More (?:products|tools|teams|people) should (?:work|be) like this\\.?|This changes (?:everything|how we [^.\\n]+)\\.?|Only time will tell\\.?)$",
+    flags: "im",
+    maxPerDoc: 0,
+    severity: "block",
+    fix: {
+      type: "llm",
+      instruction:
+        "Remove the aphoristic/broadening AI closing coda and end directly on a concrete implication or stop.",
+    },
+  },
+  {
+    id: "en-x-template-analogy",
+    tier: "structure",
+    lang: "en",
+    channels: ["x"],
+    kind: "regex",
+    pattern:
+      "(?:\\b(?:Cursor|Uber|Airbnb|Figma) for [A-Z][A-Za-z0-9_-]+\\b|\\bIn the (?:19)?\\d0s\\b[^.\\n]{0,80}\\bIn 202\\d\\b)",
+    flags: "gi",
+    maxPerDoc: 0,
+    severity: "warn",
+    fix: {
+      type: "llm",
+      instruction:
+        "Replace generic 'X for Y' or decade-contrast template with a direct concrete observation.",
+    },
+  },
+  {
+    id: "en-x-encyclopedic-appositive",
+    tier: "structure",
+    lang: "en",
+    channels: ["x"],
+    kind: "regex",
+    pattern: "\\bis a new (?:mode|way|paradigm|era|approach) of\\b",
+    flags: "gi",
+    maxPerDoc: 0,
+    severity: "block",
+    fix: {
+      type: "llm",
+      instruction:
+        "Replace encyclopedic appositive framing with direct first-person description.",
+    },
+  },
+  {
+    id: "zh-x-banned-openers",
+    tier: "structure",
+    lang: "zh",
+    channels: ["x"],
+    kind: "regex",
+    pattern:
+      "^(?:说实话[，,]?现在很多人|在这个.{0,12}时代|不得不说|其实大家有没有发现|最近大家都在聊)[，,：:]?",
+    flags: "m",
+    maxPerDoc: 0,
+    severity: "block",
+    fix: {
+      type: "llm",
+      instruction: "删掉套路开场白，直接切入具体观察、数字或判断。",
+    },
+  },
+  {
+    id: "zh-x-ai-coda",
+    tier: "structure",
+    lang: "zh",
+    channels: ["x"],
+    kind: "regex",
+    pattern: "(?:你怎么看[？?]|欢迎评论区聊聊[。.]?|这或许就是.{0,12}的未来[。.]?)$",
+    flags: "m",
+    maxPerDoc: 0,
+    severity: "warn",
+    fix: {
+      type: "llm",
+      instruction: "删去生硬互动或升华收尾，停在具体结论或实操细节。",
+    },
+  },
 ];
 
 export interface ScanAntiSlopOptions {
@@ -472,4 +572,110 @@ export function applyDeterministicFixes(params: {
     appliedFixesCount,
     remainingFindings: remainingMaskedFindings,
   };
+}
+
+const EN_SLOP_SCORE_LEXICON = [
+  "synergy",
+  "leverage",
+  "seamlessly",
+  "game-changer",
+  "paradigm shift",
+  "unlock",
+  "elevate",
+  "revolutionize",
+  "unleash",
+  "landscape",
+  "ecosystem",
+  "cutting-edge",
+  "robust",
+  "harness",
+  "foster",
+  "navigate",
+  "spearhead",
+  "moreover",
+  "furthermore",
+  "crucial",
+  "vital",
+] as const;
+
+const ZH_SLOP_SCORE_LEXICON = [
+  "重塑",
+  "颠覆",
+  "助力",
+  "深度解析",
+  "全景",
+  "核心驱动力",
+  "显著提升",
+  "全方位",
+  "不言而喻",
+  "值得关注的是",
+] as const;
+
+/**
+ * Compute a deterministic 0..100 slop score (0 = cleanest) combining:
+ * 1) anti-slop rule hits weighted by severity,
+ * 2) AI-overrepresented n-gram lexicon density (sam-paech/slop-score style),
+ * 3) micro-staccato / triad structural symmetry penalty.
+ */
+export function computeSlopScore(params: {
+  text: string;
+  lang: Lang;
+  channel?: Channel;
+  profile?: StyleProfile;
+  whitelistTerms?: string[];
+}): number {
+  const masked = maskProtectedZones(params.text).proseText;
+  const metrics = measureTextUnits(masked);
+  const scaleUnits =
+    params.lang === "zh" ? Math.max(metrics.zhEquivalentUnits, 1) : Math.max(metrics.latinWords, 1);
+
+  const findings = scanAntiSlop({
+    text: masked,
+    lang: params.lang,
+    channel: params.channel,
+    profile: params.profile,
+    whitelistTerms: params.whitelistTerms,
+    alreadyMasked: true,
+  });
+
+  let rawScore = 0;
+  for (const f of findings) {
+    rawScore += f.severity === "block" ? 18 : 7;
+  }
+
+  const lower = masked.toLowerCase();
+  const lexicon = params.lang === "zh" ? ZH_SLOP_SCORE_LEXICON : EN_SLOP_SCORE_LEXICON;
+  const whitelist = new Set(
+    [
+      ...BUILTIN_WHITELIST_TERMS,
+      ...(params.whitelistTerms ?? []),
+      ...(params.profile?.calibration?.exemptTerms ?? []),
+    ].map((t) => t.toLowerCase()),
+  );
+
+  let lexHits = 0;
+  for (const term of lexicon) {
+    if (whitelist.has(term.toLowerCase())) continue;
+    if (params.lang === "en") {
+      const re = new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi");
+      const m = lower.match(re);
+      if (m) lexHits += m.length;
+    } else if (masked.includes(term)) {
+      lexHits += masked.split(term).length - 1;
+    }
+  }
+  rawScore += (lexHits * 100) / Math.max(25, scaleUnits) * 8;
+
+  // Penalize three-line / three-sentence symmetrical micro-triads on X
+  if (params.channel === "x") {
+    const lines = masked
+      .split(/\n+/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 3 && lines.every((l) => l.length <= 60)) {
+      rawScore += 10;
+    }
+  }
+
+  return Math.min(100, Math.round(rawScore * 100) / 100);
 }

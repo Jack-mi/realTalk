@@ -12,12 +12,14 @@ import {
   hammingDistance64,
   inferModelFamily,
   isHeldOutCluster,
+  loadConfig,
   maskProtectedZones,
   measureTextUnits,
   resolveEffectiveRoles,
   restoreProtectedZones,
   segmentSentences,
   tokenizeForFts,
+  validateCrossFamilyRoles,
 } from "../src/index.js";
 
 describe("text & protection zones", () => {
@@ -203,6 +205,64 @@ describe("config & cross-family inference", () => {
     const health = checkConfigHealth(cfg, { OPENROUTER_API_KEY: "sk-test" });
     expect(health.ok).toBe(true);
     expect(health.judgeCrossFamily).toBe(true);
+  });
+
+  it("infers kimi/glm/minimax/llama families, auto-wires dual-family env keys, and enforces cross-family policy", () => {
+    expect(inferModelFamily("catpaw-cli/kimi-k3.1-pro")).toBe("moonshot");
+    expect(inferModelFamily("catpaw-cli/glm-5.4")).toBe("zhipu");
+    expect(inferModelFamily("catpaw-cli/MiniMax-M4")).toBe("minimax");
+    expect(inferModelFamily("meta/llama-4-maverick")).toBe("meta");
+    expect(inferModelFamily("friday/gemini-4-neon")).toBe("google");
+
+    // Dual-family env auto-wiring: GEMINI_API_KEY + OPENAI_API_KEY simultaneously
+    const dualCfg = loadConfig({
+      cwd: "/tmp",
+      homeDir: "/tmp/nonexistent-realtalk-home",
+      env: {
+        GEMINI_API_KEY: "gm-key",
+        OPENAI_API_KEY: "oa-key",
+      },
+    });
+    const dualRoles = resolveEffectiveRoles(dualCfg);
+    expect(dualRoles.writer.resolvedFamily).toBe("google");
+    expect(dualRoles.critic.resolvedFamily).toBe("openai");
+    expect(dualRoles.judge.resolvedFamily).toBe("openai");
+    expect(dualRoles.criticSameFamily).toBe(false);
+    expect(dualRoles.judgeSameFamily).toBe(false);
+
+    // Role-level env overrides (provider:model)
+    const overrideCfg = loadConfig({
+      cwd: "/tmp",
+      homeDir: "/tmp/nonexistent-realtalk-home",
+      env: {
+        GEMINI_API_KEY: "gm-key",
+        OPENAI_API_KEY: "oa-key",
+        REALTALK_WRITER: "openai:gpt-4.1",
+        REALTALK_CRITIC: "google:gemini-2.5-pro",
+      },
+    });
+    const overrideRoles = resolveEffectiveRoles(overrideCfg);
+    expect(overrideRoles.writer.provider).toBe("openai");
+    expect(overrideRoles.critic.provider).toBe("google");
+    expect(overrideRoles.criticSameFamily).toBe(false);
+
+    // Fail-closed cross-family validation when critic/judge share family with writer
+    const sameCfg = loadConfig({
+      cwd: "/tmp",
+      homeDir: "/tmp/nonexistent-realtalk-home",
+      env: { OPENAI_API_KEY: "oa-key" },
+    });
+    expect(() =>
+      validateCrossFamilyRoles(sameCfg, { checkCritic: true, checkJudge: true, failClosed: true }),
+    ).toThrow(/Cross-family/);
+    expect(
+      validateCrossFamilyRoles(sameCfg, {
+        checkCritic: true,
+        checkJudge: true,
+        failClosed: true,
+        allowSameFamily: true,
+      }).ok,
+    ).toBe(true);
   });
 });
 

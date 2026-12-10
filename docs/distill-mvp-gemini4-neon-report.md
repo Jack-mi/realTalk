@@ -5,6 +5,11 @@
 
 ---
 
+> **数据来源（复核入口）**：本报告的 Gemini 4 Neon 实验全部在隔离 `--data-dir` 下进行，不在主库 `~/.realtalk/realtalk.db`。
+> - 隔离实验库：`/Users/miller/.gemini/antigravity/brain/0e99d652-dd6e-4f36-b9db-7884ce409cfa/scratch/gemini4-neon-data/realtalk.db`，含 5 条 Gemini `eval_runs`：`run_86df2730-bea` 0.2813、`run_d4083fd9-dcf` 0.375、`run_89eca46b-be0` 0.6563，`karpathy-x` 的 `run_601ce827-175` 与 `run_bdbdf0e8-825` 均为 0.0。
+> - 跨族终验 `0.708`：同目录 `v3-simon-kimi-final.json`（`realTalkAvgFoolScore 0.7083`、`avgRubric4 3.375`、7/8），脚本 `verify-simon-v3-kimi.mjs`（judge `catpaw-cli/kimi-k3.1-pro`，4 干扰项 × 3 洗牌）。
+> - 注意：`0.708` 是对已生成 V3 草稿的换裁判复验，结果只落 JSON，未写入任何 DB 的 `eval_runs`；主库只有 `MiniMax-M4` 的 run。该 scratch 目录属会话临时目录，可能被清理。
+
 ## 1. `simon-long` 全程单变量迭代曲线（8 条同留出文档）
 
 | 版本 | 关键变量 | Writer / Critic | Judge | **`foolScore`** | 骗过条数 | 逐条 `foolScore` | `Rubric4` | `slop/1k` |

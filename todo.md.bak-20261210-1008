@@ -1,0 +1,34 @@
+# realTalk · todo.md
+
+> 创建于 2026-12-09（Asia/Shanghai）。此前项目里**没有** todo.md（已在 `~/` 下搜索确认），所以这是新建的，没有旧文件可备份。
+> 项目历史文档在 `docs/`（架构 `00–10`、`distill-mvp-*.md`、`update-plan.md`）；其中 `docs/distill-mvp-handoff.md` 是 2026-12-06 的**已归档历史快照**，不要按它操作。
+> **完整的任务背景、硬性规定、环境、结果历史、风险、下一步、协作习惯、记忆和给新 bot 的第一条消息都在 [`HANDOFF.md`](./HANDOFF.md)。新 bot 先读它。**
+
+## 当前状态：HOLD（2026-12-09 14:44，Miller："先hold任务吧"）
+
+没有 Miller 的明确同意，不要启动任何新一轮、也不要重启主 judge。
+
+## 一眼看懂
+
+- 目标：@Miller_coder X 冷启动 + realTalk 拟人化发帖；验收 foolScore = 1 − 被抓率 ≥ 0.5（5 选 1，随机被抓率 20%）。
+- 已证明：蒸馏有效（baseline 被抓 85.6% → distilled 52.2%）；v3 原创帖 200 次抽查 foolScore 0.69 [0.62–0.75]。
+- 弱项：quote（47.2% 被抓）。per_kind_v1 小批量迭代：r1 8/15 → r2 6/15 → r3 3/15；r4 生成完、判卷 2/12 即被 hold（2 次都被抓）。
+- 禁令摘要：只英文；不发送任何内容；不动 GPU/微调；不采集 codexwright；不改源码，只写 `~/realtalk-corpus/`；不读 `CATPAW_API_KEY`；不删结果；不改 config；主 judge 保持停止；生成帖绝不 @ 任何人。
+
+## TODO（等 Miller 的 go，顺序见 HANDOFF §8）
+
+- [ ] 1. 问 Miller：r4 续跑判卷（剩 10 次）还是用 quote_v4 换新 base 重跑
+- [ ] 2. 冻结 quote 规则（写入固定文件，之后不改）
+- [ ] 3. 20 个 heldout quote base 只跑一次（约 330 次调用；目标被抓 ≤40%，13 个配对 base 的 sign test）
+- [ ] 4. 第二个 judge 模型交叉判卷（约 100 次调用）
+- [ ] 5. 规则代码检查跑在真人帖上，测误报（0 次模型调用）
+- [ ] 6. reply 补充判卷（约 160 次调用，不需要生成；同类型真人 + 真人放 AI 位对照）
+- [ ] 7. 只有 quote 修好之后：先 200 次摸底，再跑完整 900 次 v3 lineup（`run_sample/v3_full/lineup_input_v3.json` 已建好）
+- [ ] 8. （可选）规则并回完整流水线；不达标则做 quote profile 重建的消融实验
+
+## 待 Miller 决定的遗留项
+
+- 主 judge（`run_sample/status.json` 停在 200/900，用的是旧草稿）：Ari 建议不要继续；保持停止等 Miller 复核。
+- keepawake 遗留物（ARI-6）：是否清理，等 Miller 回复；**未经同意不要删**。
+- 把 bot 模板 URL 和"记忆"交给新 bot 时，Miller 会另行提供；本仓库不含任何密钥。
+

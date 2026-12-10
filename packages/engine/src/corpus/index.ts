@@ -432,6 +432,7 @@ export interface IngestOptions {
   llmClean?: boolean;
   llm?: LlmClient;
   dryRun?: boolean;
+  minChars?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -883,6 +884,11 @@ export async function ingestSamples(
     if (!verdict.accepted) {
       const reason: ProseRejectReason = verdict.reason ?? "not-prose";
       report.skippedReasons[reason] = (report.skippedReasons[reason] ?? 0) + 1;
+      continue;
+    }
+
+    if (options.minChars && cleanText.trim().length < options.minChars) {
+      report.skippedReasons["too-short"] = (report.skippedReasons["too-short"] ?? 0) + 1;
       continue;
     }
 

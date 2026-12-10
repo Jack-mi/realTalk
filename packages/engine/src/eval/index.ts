@@ -3,6 +3,7 @@ import {
   type BlindLineupJudge,
   type Channel,
   checkVerbatimOverlap,
+  computeSlopScore,
   computeStylometricDistance,
   detectLang,
   type EvalDatasetItem,
@@ -17,10 +18,14 @@ import {
   RealTalkError,
   type RubricScores,
   resolveEffectiveRoles,
+  type ShortPostEvalItemReport,
+  type ShortPostEvalReport,
+  type ShortPostFixture,
   type StyleProfile,
   type StyleRegister,
   scanAntiSlop,
   segmentSentences,
+  validateCrossFamilyRoles,
 } from "@realtalk/core";
 import { z } from "zod";
 import { getPromptTrack } from "../prompts/index.js";
@@ -119,10 +124,20 @@ export function alignExcerptNaturalBoundary(
   return sentBuf && finalLen >= minLen && finalLen <= maxLen ? sentBuf : undefined;
 }
 
-function shuffleWithIndex<T>(items: T[]): T[] {
+export function createSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function shuffleWithIndex<T>(items: T[], rng: () => number = Math.random): T[] {
   const copy = [...items];
   for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(rng() * (i + 1));
     [copy[i], copy[j]] = [copy[j]!, copy[i]!];
   }
   return copy;
@@ -176,6 +191,7 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     shuffles: number;
     lang: Lang;
     register?: StyleRegister;
+    rng?: () => number;
   }): Promise<NonNullable<QualityReport["lineup"]>> {
     const nDistractors = params.distractors.length;
     const sem =
@@ -183,10 +199,13 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
 
     const trialResults = await Promise.all(
       Array.from({ length: params.shuffles }, async () => {
-        const slots = shuffleWithIndex([
-          { isAi: true, text: params.draftText },
-          ...params.distractors.map((t) => ({ isAi: false, text: t })),
-        ]);
+        const slots = shuffleWithIndex(
+          [
+            { isAi: true, text: params.draftText },
+            ...params.distractors.map((t) => ({ isAi: false, text: t })),
+          ],
+          params.rng,
+        );
         const aiIndex = slots.findIndex((s) => s.isAi);
 
         const formattedSlots = slots
@@ -251,6 +270,7 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     register?: StyleRegister;
     excludeDocumentIds?: string[];
     shuffles?: number;
+    rng?: () => number;
   }): Promise<{
     report?: QualityReport["lineup"];
     secondaryReport?: QualityReport["lineup"];
@@ -364,6 +384,7 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       shuffles,
       lang: params.lang,
       register: effectiveRegister,
+      rng: params.rng,
     });
 
     if (!roles.judgeSecondary) {
@@ -378,6 +399,7 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       shuffles,
       lang: params.lang,
       register: effectiveRegister,
+      rng: params.rng,
     });
 
     return {
@@ -487,6 +509,13 @@ export async function evaluateDraftQuality(params: {
     profile,
     whitelistTerms: params.config.antislop?.whitelistTerms,
   });
+  const slopScore = computeSlopScore({
+    text: params.draftText,
+    lang,
+    channel: params.channel,
+    profile,
+    whitelistTerms: params.config.antislop?.whitelistTerms,
+  });
 
   const allCorpusDocs = params.store
     .listDocuments(params.styleId)
@@ -545,6 +574,7 @@ export async function evaluateDraftQuality(params: {
     rubric,
     stylometricDistance,
     slopHits,
+    slopScore,
     verbatim,
     warnings,
     judgeSameFamily,
@@ -907,4 +937,225 @@ export function getEvalHistory(store: RealTalkStore, styleId: string) {
         : undefined,
     };
   });
+}
+
+export interface ShortPostEvalDeps {
+  store: RealTalkStore;
+  llm: LlmClient;
+  config: RealTalkConfig;
+  fixture: ShortPostFixture;
+  styleId: string;
+  profile: StyleProfile;
+  seed?: number;
+  maxItems?: number;
+  includeBaseline?: boolean;
+  includeRubric?: boolean;
+  allowSameFamily?: boolean;
+  minFoolScore?: number;
+  maxAvgSlopPer1k?: number;
+  maxAvgSlopScore?: number;
+  generateShortPost: (params: {
+    item: ShortPostFixture["evalItems"][number];
+    retryFeedback?: string[];
+  }) => Promise<{ text: string; report: QualityReport }>;
+}
+
+export async function runShortPostEval(deps: ShortPostEvalDeps): Promise<ShortPostEvalReport> {
+  const { store, llm, config, fixture, styleId, profile } = deps;
+  validateCrossFamilyRoles(config, {
+    checkCritic: true,
+    checkJudge: true,
+    failClosed: true,
+    allowSameFamily: deps.allowSameFamily,
+  });
+
+  const seed = deps.seed ?? 42;
+  const rng = createSeededRng(seed);
+  const roles = resolveEffectiveRoles(config);
+  const concurrency = Math.max(1, config.eval.concurrency ?? 6);
+  const judgeSem = new ConcurrencySemaphore(concurrency);
+  const judge = new SqliteBlindLineupJudge(store, llm, config, judgeSem);
+
+  const evalPool = fixture.evalItems
+    .filter((it) => it.split === "eval")
+    .slice(0, deps.maxItems ?? fixture.evalItems.length);
+  if (evalPool.length === 0) {
+    throw new RealTalkError(
+      "CORPUS_INSUFFICIENT",
+      `Short-post fixture "${fixture.name}" has 0 eval items.`,
+    );
+  }
+
+  const results = await Promise.all(
+    evalPool.map(async (item) => {
+      const out = await deps.generateShortPost({ item });
+      const judged = await judge.evaluate({
+        draftText: out.text,
+        styleId,
+        lang: item.lang,
+        channel: "x",
+        excludeDocumentIds: [item.id],
+        rng,
+      });
+      const foolScore = judged.report?.foolScore ?? 0;
+
+      const [rubric, baselineFoolScore] = await Promise.all([
+        deps.includeRubric
+          ? judgeSem.run(() =>
+              evaluateRubric({
+                llm,
+                draftText: out.text,
+                profile,
+                channel: "x",
+                lang: item.lang,
+              }),
+            )
+          : Promise.resolve(undefined),
+        deps.includeBaseline
+          ? (async () => {
+              const rawRes = await llm.generateText({
+                role: "writer",
+                system:
+                  item.lang === "zh"
+                    ? "你是一个中文社交写作助手。"
+                    : "You are a helpful social media writer.",
+                prompt:
+                  item.lang === "zh"
+                    ? `请写一条简短自然的 X 帖子（15-45 词），不要使用列表或套话：\n${item.spark}`
+                    : `Write a short X post (15-45 words) about:\n${item.spark}`,
+                temperature: 0.7,
+              });
+              const baseJ = await judge.evaluate({
+                draftText: rawRes.text,
+                styleId,
+                lang: item.lang,
+                channel: "x",
+                excludeDocumentIds: [item.id],
+                rng,
+              });
+              return baseJ.report?.foolScore;
+            })()
+          : Promise.resolve(undefined),
+      ]);
+
+      const metrics = measureTextUnits(out.text);
+      const scaleUnits =
+        item.lang === "zh"
+          ? Math.max(metrics.zhEquivalentUnits, 1)
+          : Math.max(metrics.latinWords, 1);
+      const blockHits = out.report.slopHits.filter((h) => h.severity === "block").length;
+      const slopPer1k = (blockHits * 1000) / scaleUnits;
+      const slopScore =
+        out.report.slopScore ??
+        computeSlopScore({
+          text: out.text,
+          lang: item.lang,
+          channel: "x",
+          profile,
+          whitelistTerms: config.antislop?.whitelistTerms,
+        });
+
+      const itemReport: ShortPostEvalItemReport = {
+        id: item.id,
+        author: item.author,
+        draftText: out.text,
+        foolScore,
+        baselineFoolScore,
+        rubricOverall: rubric?.overall,
+        slopHitsCount: out.report.slopHits.length,
+        slopPer1k,
+        slopScore,
+        stylometricDistance: out.report.stylometricDistance,
+        criticStatus: out.report.criticStatus,
+        criticRounds: out.report.criticRounds,
+        caughtReasons: judged.report?.caughtReasons ?? [],
+      };
+      return itemReport;
+    }),
+  );
+
+  const avg = (arr: number[]) =>
+    arr.length === 0 ? 0 : arr.reduce((a, b) => a + b, 0) / arr.length;
+
+  const foolScores = results.map((r) => r.foolScore).filter((v): v is number => v !== undefined);
+  const baseScores = results
+    .map((r) => r.baselineFoolScore)
+    .filter((v): v is number => v !== undefined);
+  const rubricScores = results
+    .map((r) => r.rubricOverall)
+    .filter((v): v is number => v !== undefined);
+
+  const realTalkAvgFoolScore = avg(foolScores);
+  const baselineAvgFoolScore = baseScores.length > 0 ? avg(baseScores) : undefined;
+  const avgRubricScore = rubricScores.length > 0 ? avg(rubricScores) : undefined;
+  const avgSlopPer1k = avg(results.map((r) => r.slopPer1k));
+  const avgSlopScore = avg(results.map((r) => r.slopScore));
+  const antiSlopHitRate = results.filter((r) => r.slopHitsCount > 0).length / results.length;
+  const avgStylometricDistance = avg(results.map((r) => r.stylometricDistance));
+
+  const regressions: string[] = [];
+  const minFool = deps.minFoolScore ?? fixture.thresholds?.minFoolScore;
+  const maxSlop1k = deps.maxAvgSlopPer1k ?? fixture.thresholds?.maxAvgSlopPer1k;
+  const maxSlopScore = deps.maxAvgSlopScore ?? fixture.thresholds?.maxAvgSlopScore;
+  const maxDist = fixture.thresholds?.maxAvgStylometricDistance;
+  const minRubric = fixture.thresholds?.minRubricOverall;
+
+  if (minFool !== undefined && realTalkAvgFoolScore < minFool) {
+    regressions.push(
+      `realTalkAvgFoolScore ${realTalkAvgFoolScore.toFixed(3)} < threshold ${minFool.toFixed(3)}`,
+    );
+  }
+  if (maxSlop1k !== undefined && avgSlopPer1k > maxSlop1k) {
+    regressions.push(`avgSlopPer1k ${avgSlopPer1k.toFixed(2)} > threshold ${maxSlop1k.toFixed(2)}`);
+  }
+  if (maxSlopScore !== undefined && avgSlopScore > maxSlopScore) {
+    regressions.push(
+      `avgSlopScore ${avgSlopScore.toFixed(2)} > threshold ${maxSlopScore.toFixed(2)}`,
+    );
+  }
+  if (maxDist !== undefined && avgStylometricDistance > maxDist) {
+    regressions.push(
+      `avgStylometricDistance ${avgStylometricDistance.toFixed(3)} > threshold ${maxDist.toFixed(3)}`,
+    );
+  }
+  if (minRubric !== undefined && avgRubricScore !== undefined && avgRubricScore < minRubric) {
+    regressions.push(
+      `avgRubricScore ${avgRubricScore.toFixed(2)} < threshold ${minRubric.toFixed(2)}`,
+    );
+  }
+
+  return {
+    fixtureName: fixture.name,
+    fixtureVersion: fixture.version,
+    styleId,
+    seed,
+    itemCount: results.length,
+    realTalkAvgFoolScore,
+    baselineAvgFoolScore,
+    avgRubricScore,
+    avgSlopPer1k,
+    avgSlopScore,
+    antiSlopHitRate,
+    avgStylometricDistance,
+    passed: regressions.length === 0,
+    regressions,
+    rolesUsed: {
+      writer: {
+        provider: roles.writer.provider,
+        model: roles.writer.model,
+        family: roles.writer.resolvedFamily,
+      },
+      critic: {
+        provider: roles.critic.provider,
+        model: roles.critic.model,
+        family: roles.critic.resolvedFamily,
+      },
+      judge: {
+        provider: roles.judge.provider,
+        model: roles.judge.model,
+        family: roles.judge.resolvedFamily,
+      },
+    },
+    items: results,
+  };
 }
