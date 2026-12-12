@@ -435,3 +435,193 @@ describe("shortpost v6.1 deterministic checks", () => {
     expect(ranked[0]?.variant).toBe(2);
   });
 });
+
+describe("shortpost v7 R3 deterministic signals", () => {
+  const QUOTED = "We just shipped claude4 and k3.1 at the same price";
+  const PARENT = "Thinking about moving my agent loop onto claude4 and k3.1";
+
+  const quoteCtx = (overrides: Partial<ShortPostCheckContext> = {}): ShortPostCheckContext =>
+    makeCtx({
+      kind: "quote",
+      synthesisMode: "general_human",
+      source: "two models landed at the same price today",
+      context: QUOTED,
+      maxWordsOverride: 40,
+      pack: {
+        source_specifics: ["claude4", "k3.1"],
+        author_specifics: [],
+        specifics: ["claude4", "k3.1"],
+        author_posts: [],
+        context_text: QUOTED,
+      },
+      ...overrides,
+    });
+
+  const replyCtx = (overrides: Partial<ShortPostCheckContext> = {}): ShortPostCheckContext =>
+    makeCtx({
+      kind: "reply",
+      synthesisMode: "general_human",
+      source: "agent loop runtime choice",
+      context: PARENT,
+      maxWordsOverride: 40,
+      pack: {
+        source_specifics: ["claude4", "k3.1"],
+        author_specifics: [],
+        specifics: ["claude4", "k3.1"],
+        author_posts: [],
+        context_text: PARENT,
+      },
+      ...overrides,
+    });
+
+  const quoteAllow = computeSurfaceAllowances(PLAIN_EXEMPLARS, "quote");
+  const replyAllow = computeSurfaceAllowances(PLAIN_EXEMPLARS, "reply");
+
+  it("flags a quoted announcement turned into a procedure only with an imperative opener and 2+ reused identifiers", () => {
+    const fired = checkShortPost(
+      "Try claude4 against k3.1 on your own repo",
+      quoteAllow,
+      quoteCtx(),
+    ).map((v) => v.rule);
+    expect(fired).toContain("r3_quote_cta_checklist");
+    expect(fired).toContain("r3_context_identifier_reuse");
+
+    const oneIdentifier = checkShortPost(
+      "Try claude4 on your own repo",
+      quoteAllow,
+      quoteCtx(),
+    ).map((v) => v.rule);
+    expect(oneIdentifier).not.toContain("r3_quote_cta_checklist");
+    expect(oneIdentifier).not.toContain("r3_context_identifier_reuse");
+
+    const noImperative = checkShortPost(
+      "claude4 and k3.1 are the same price now",
+      quoteAllow,
+      quoteCtx(),
+    ).map((v) => v.rule);
+    expect(noImperative).not.toContain("r3_quote_cta_checklist");
+    expect(noImperative).toContain("r3_context_identifier_reuse");
+  });
+
+  it("flags an invented first-hand anecdote opener on quote posts only", () => {
+    const quoteFired = checkShortPost(
+      "I ran claude4 through k3.1 last week and it held up",
+      quoteAllow,
+      quoteCtx(),
+    ).map((v) => v.rule);
+    expect(quoteFired).toContain("r3_quote_firsthand_anecdote");
+
+    const noOpener = checkShortPost(
+      "the pricing is the whole story here",
+      quoteAllow,
+      quoteCtx(),
+    ).map((v) => v.rule);
+    expect(noOpener).not.toContain("r3_quote_firsthand_anecdote");
+
+    const originalFired = checkShortPost(
+      "I ran claude4 through k3.1 last week",
+      computeSurfaceAllowances(PLAIN_EXEMPLARS, "original"),
+      makeCtx({ kind: "original", synthesisMode: "general_human" }),
+    ).map((v) => v.rule);
+    expect(originalFired).not.toContain("r3_quote_firsthand_anecdote");
+  });
+
+  it("flags the empathy-then-reassurance script only when both halves are present", () => {
+    const both = checkShortPost(
+      "man that's rough. doesn't have to be that way though",
+      replyAllow,
+      replyCtx(),
+    ).map((v) => v.rule);
+    expect(both).toContain("r3_reply_empathy_script");
+
+    const condolenceOnly = checkShortPost("man that's rough", replyAllow, replyCtx()).map(
+      (v) => v.rule,
+    );
+    expect(condolenceOnly).not.toContain("r3_reply_empathy_script");
+
+    const reassuranceOnly = checkShortPost(
+      "doesn't have to be that way though",
+      replyAllow,
+      replyCtx(),
+    ).map((v) => v.rule);
+    expect(reassuranceOnly).not.toContain("r3_reply_empathy_script");
+  });
+
+  it("flags stock solution framing and blanket enthusiasm on replies", () => {
+    const stock = checkShortPost(
+      "that's what APIs are for. you can already wire up whatever you want",
+      replyAllow,
+      replyCtx(),
+    ).map((v) => v.rule);
+    expect(stock).toContain("r3_reply_stock_solution");
+
+    const blanket = checkShortPost(
+      "the soundtrack alone is reason enough to love it",
+      replyAllow,
+      replyCtx(),
+    ).map((v) => v.rule);
+    expect(blanket).toContain("r3_reply_blanket_enthusiasm");
+
+    const clean = checkShortPost(
+      "the loop already retries twice, so the extra latency is the real cost",
+      replyAllow,
+      replyCtx(),
+    ).map((v) => v.rule);
+    expect(clean).not.toContain("r3_reply_stock_solution");
+    expect(clean).not.toContain("r3_reply_blanket_enthusiasm");
+    expect(clean).not.toContain("r3_reply_empathy_script");
+  });
+
+  it("flags context identifier reuse on replies and falls back to ctx.context when the pack has none", () => {
+    const withPack = checkShortPost(
+      "claude4 and k3.1 both choke on the same tool call",
+      replyAllow,
+      replyCtx(),
+    ).map((v) => v.rule);
+    expect(withPack).toContain("r3_context_identifier_reuse");
+
+    const withoutPack = checkShortPost(
+      "claude4 and k3.1 both choke on the same tool call",
+      replyAllow,
+      replyCtx({
+        pack: {
+          source_specifics: ["claude4", "k3.1"],
+          author_specifics: [],
+          specifics: ["claude4", "k3.1"],
+          author_posts: [],
+        },
+      }),
+    ).map((v) => v.rule);
+    expect(withoutPack).toContain("r3_context_identifier_reuse");
+
+    const noContext = checkShortPost(
+      "claude4 and k3.1 both choke on the same tool call",
+      replyAllow,
+      replyCtx({
+        context: undefined,
+        pack: {
+          source_specifics: ["claude4", "k3.1"],
+          author_specifics: [],
+          specifics: ["claude4", "k3.1"],
+          author_posts: [],
+        },
+      }),
+    ).map((v) => v.rule);
+    expect(noContext).not.toContain("r3_context_identifier_reuse");
+  });
+
+  it("keeps the R3 signals off the v6.1 rule set", () => {
+    const v61 = checkShortPost(
+      "man that's rough. doesn't have to be that way though",
+      replyAllow,
+      makeCtx({
+        kind: "reply",
+        source: "agent loop runtime choice",
+        context: PARENT,
+        maxWordsOverride: 40,
+      }),
+    ).map((v) => v.rule);
+    expect(v61).not.toContain("r3_reply_empathy_script");
+    expect(v61).not.toContain("r3_context_identifier_reuse");
+  });
+});

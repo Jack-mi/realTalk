@@ -100,6 +100,9 @@ export const SHORT_POST_GENERAL_HUMAN_EXTRA_RULES: Record<ShortPostKind, readonl
     "explains",
     "self_restate",
     "v6_1_entity_repeat",
+    "r3_quote_cta_checklist",
+    "r3_quote_firsthand_anecdote",
+    "r3_context_identifier_reuse",
   ],
   reply: [
     "authority",
@@ -115,6 +118,10 @@ export const SHORT_POST_GENERAL_HUMAN_EXTRA_RULES: Record<ShortPostKind, readonl
     "v7_slogan_closer",
     "v7_reply_support_script",
     "v6_1_entity_repeat",
+    "r3_reply_empathy_script",
+    "r3_reply_stock_solution",
+    "r3_reply_blanket_enthusiasm",
+    "r3_context_identifier_reuse",
   ],
 };
 
@@ -214,6 +221,21 @@ const V7_QUOTE_PRAISE_OPENER_RE =
   /^\s*(great (point|take|post|thread|breakdown|insight)|spot on|couldn['\u2019]t agree more|this is so true|love this( take| point)?|100% this|well said|absolutely agree|brilliant (point|take|breakdown)|such an important (point|take)|this right here)[!.,:\s]/i;
 const V7_REPLY_SUPPORT_SCRIPT_RE =
   /\b(thanks for sharing|thank you for sharing|great question[!.]|i totally understand|happy to help|feel free to reach out|let me know if you need|appreciate you bringing|thank you for bringing this up|you might want to consider|hope this helps)\b/i;
+// R3 signals. Each one was measured on the Train+Dev human corpus before shipping
+// (`scripts/15_r3_signal_fp_probe.mjs`, 1,574 posts): 0.00%-0.56% human false positives each,
+// 0.13% combined, hard redlines untouched. Keep the patterns identical to the measured probe.
+const R3_QUOTE_CTA_OPENER_RE =
+  /^\s*(give yourself|try|drop|check out|bookmark|go ahead|run|test|head to|open|install|sign up|download|watch|read|listen|grab)\b/i;
+const R3_FIRSTHAND_OPENER_RE =
+  /^\s*(i usually|i ran|i tried|i've been|i have been|i spent|i built|i tested|i've been using|my friend and i)\b/i;
+const R3_CONDOLENCE_RE =
+  /\b(that('s| is) rough|sorry you|that sucks|my condolences|that('s| is) hard|hang in there|sorry to hear)\b/i;
+const R3_REASSURANCE_RE =
+  /\b(doesn'?t have to be|it gets better|you'?ve got this|hope things|you can always|it will get better|things will get better)\b/i;
+const R3_STOCK_SOLUTION_RE =
+  /\b(that('s| is) what [a-z ]{1,20} (is|are) for|you can just (build|use|do|wire)|you already can|just use the api|there('s| is) an api)\b/i;
+const R3_BLANKET_ENTHUSIASM_RE =
+  /\b(every (track|episode|part|song|scene) (still )?(hits|slaps|is great|is perfect)|reason enough to love|so much fun|absolute(ly)? (love|gem|banger))\b/i;
 
 const STOP_WORDS = new Set(
   "the a an and or but of to in on at for with by from as is are was were be been it its this that these those i you we they he she my your our their not no so if then than too very just can will would should could do does did have has had get gets got more most some any all out up down over into about like really still also even only one two".split(
@@ -325,6 +347,27 @@ function countSentencesForShortPost(text: string): number {
 
 function countNumberTokens(text: string): number {
   return (text.match(/\b\d[\d,.]*(?:[kKmMbBx%]|\+)?/g) || []).length;
+}
+
+// Tokens that carry both letters and digits (model names, versions, metrics). Used by the R3
+// context-reuse signals, which were measured with exactly this tokenizer.
+function r3Identifiers(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const token of (text || "").split(/[^A-Za-z0-9._-]+/)) {
+    if (token.length < 4) continue;
+    if (!/[A-Za-z]/.test(token) || !/\d/.test(token)) continue;
+    found.add(token.toLowerCase());
+  }
+  return found;
+}
+
+function r3ReusedIdentifiers(text: string, contextText: string): string[] {
+  const context = r3Identifiers(contextText);
+  if (context.size === 0) return [];
+  const draft = r3Identifiers(text);
+  const reused: string[] = [];
+  for (const token of context) if (draft.has(token)) reused.push(token);
+  return reused;
 }
 
 function contentWordStems(text: string): string[] {
@@ -951,6 +994,73 @@ export function checkShortPost(
         rule: "v7_reply_support_script",
         quote: supportMatch[0],
         issue: `Support-agent / assistant reply phrasing ("${supportMatch[0]}"). Reply like a person in a thread.`,
+      });
+    }
+  }
+  const r3ContextText = ctx.pack?.context_text ?? ctx.context ?? "";
+  if (kind === "quote" && extra.includes("r3_quote_cta_checklist") && r3ContextText) {
+    const ctaOpener = trimmed.match(R3_QUOTE_CTA_OPENER_RE);
+    const reused = ctaOpener ? r3ReusedIdentifiers(trimmed, r3ContextText) : [];
+    if (ctaOpener && reused.length >= 2) {
+      violations.push({
+        rule: "r3_quote_cta_checklist",
+        quote: ctaOpener[0].trim(),
+        issue: `Turns the quoted post into a procedure or checklist (imperative opener plus ${reused.length} identifiers reused from the quoted post: ${reused.join(", ")}). React with a verdict or doubt instead.`,
+      });
+    }
+  }
+  if (kind === "quote" && extra.includes("r3_quote_firsthand_anecdote")) {
+    const firsthand = trimmed.match(R3_FIRSTHAND_OPENER_RE);
+    if (firsthand) {
+      violations.push({
+        rule: "r3_quote_firsthand_anecdote",
+        quote: firsthand[0].trim(),
+        issue: `Invented first-hand anecdote opener ("${firsthand[0].trim()}"). Delete it unless the brief contains first-hand material.`,
+      });
+    }
+  }
+  if (kind === "reply" && extra.includes("r3_reply_empathy_script")) {
+    const condolence = trimmed.match(R3_CONDOLENCE_RE);
+    const reassurance = trimmed.match(R3_REASSURANCE_RE);
+    if (condolence && reassurance) {
+      violations.push({
+        rule: "r3_reply_empathy_script",
+        quote: `${condolence[0]} ... ${reassurance[0]}`,
+        issue: `Empathy-then-reassurance script ("${condolence[0]}" + "${reassurance[0]}"). Cut the reassurance and respond to what the parent said.`,
+      });
+    }
+  }
+  if (kind === "reply" && extra.includes("r3_reply_stock_solution")) {
+    const stock = trimmed.match(R3_STOCK_SOLUTION_RE);
+    if (stock) {
+      violations.push({
+        rule: "r3_reply_stock_solution",
+        quote: stock[0],
+        issue: `Stock solution framing that closes the topic ("${stock[0]}"). Make a situated move on the parent's specific claim.`,
+      });
+    }
+  }
+  if (kind === "reply" && extra.includes("r3_reply_blanket_enthusiasm")) {
+    const blanket = trimmed.match(R3_BLANKET_ENTHUSIASM_RE);
+    if (blanket) {
+      violations.push({
+        rule: "r3_reply_blanket_enthusiasm",
+        quote: blanket[0],
+        issue: `Blanket enthusiasm with no named specific ("${blanket[0]}"). Name the specific thing or cut the praise.`,
+      });
+    }
+  }
+  if (
+    (kind === "quote" || kind === "reply") &&
+    extra.includes("r3_context_identifier_reuse") &&
+    r3ContextText
+  ) {
+    const reused = r3ReusedIdentifiers(trimmed, r3ContextText);
+    if (reused.length >= 2) {
+      violations.push({
+        rule: "r3_context_identifier_reuse",
+        quote: reused.join(", "),
+        issue: `Reuses ${reused.length} identifiers from the ${kind === "quote" ? "quoted" : "parent"} post (${reused.join(", ")}). React in your own words instead of proving you read it.`,
       });
     }
   }

@@ -251,6 +251,110 @@ describe("v7 general_human distillation, cohesive retrieval & multi-judge blind 
     store.close();
   });
 
+  it("injects the R3 quote and reply rules into writer, critic, and span prompts", async () => {
+    const profile: StyleProfile = {
+      id: "x-human-quote",
+      version: 1,
+      author: { name: "General Human", isSelf: false },
+      languages: ["en"],
+      register: "editorial",
+      synthesisMode: "general_human",
+      measurements: {},
+      voice: {
+        formal_casual: 7,
+        technical_accessible: 6,
+        serious_playful: 5,
+        concise_elaborate: 3,
+        reserved_expressive: 5,
+      },
+      lexicon: { signature: [], preferred: [], avoid: [] },
+      templates: { hooks: [], transitions: [], closers: [], argumentMoves: [] },
+      styleGuideMarkdown: "# General Human X",
+      provenance: {
+        corpusDocs: 50,
+        heldOutDocs: 0,
+        confidence: "high",
+        builtAt: "2026-12-12T00:00:00.000Z",
+        extractorModel: "mock",
+      },
+    };
+    const brief: MasterBrief = {
+      thesis: "two models landed at the same price",
+      targetAudience: "developers",
+      keyEvidence: [],
+      stance: "direct observation",
+      constraints: [],
+      concreteFacts: ["claude4", "k3.1"],
+      artifacts: [],
+    };
+    const pack = {
+      source_specifics: ["claude4", "k3.1"],
+      author_specifics: [],
+      specifics: ["claude4", "k3.1"],
+      author_posts: [],
+      context_text: "We just shipped claude4 and k3.1 at the same price",
+    };
+    const xSpec = getChannelSpec("x");
+
+    for (const kind of ["quote", "reply"] as const) {
+      const llm = new MockLlmClient({
+        responder: ({ system }) => {
+          if (system.includes("EditorialCritic")) {
+            return { issues: [], revisedDraft: "same price, different defaults" };
+          }
+          return { rawText: "same price, different defaults" };
+        },
+      });
+      const shortPost = {
+        kind,
+        synthesisMode: "general_human" as const,
+        groundingPack: pack,
+        hardMaxWords: 35,
+        targetLengthRange: { min: 10, target: 20, max: 35 },
+      };
+      await runWriter({
+        llm,
+        lang: "en",
+        input: { brief, profile, exemplars: [], channelSpec: xSpec, shortPost },
+      });
+      await runEditorialCritic({
+        llm,
+        draftText: "same price, different defaults",
+        brief,
+        profile,
+        channelSpec: xSpec,
+        lang: "en",
+        shortPost,
+      });
+      await runSpanRewriter({
+        llm,
+        draftText: "same price, different defaults",
+        issues: ["trim"],
+        brief,
+        profile,
+        channelSpec: xSpec,
+        lang: "en",
+        shortPost,
+      });
+      const [writerCall, criticCall, spanCall] = llm.calls;
+      expect(writerCall?.system).toContain(`GENERAL-HUMAN X ${kind.toUpperCase()}`);
+      expect(writerCall?.system).toContain("(v7.2");
+      expect(criticCall?.system).toContain("(v7.2");
+      expect(spanCall?.system).toContain("(v7.2");
+      expect(spanCall?.system).toContain("Also (R3):");
+      expect(criticCall?.system).toContain("must NOT be returned with empty issues");
+      if (kind === "quote") {
+        expect(writerCall?.system).toContain("specific CLAIM");
+        expect(writerCall?.system).toContain("first-hand anecdote");
+        expect(criticCall?.system).toContain('(j) a "minor flaw, then positive payoff"');
+      } else {
+        expect(writerCall?.system).toContain("situated conversational move");
+        expect(writerCall?.system).toContain("No blanket enthusiasm");
+        expect(criticCall?.system).toContain("(j) performed casualness");
+      }
+    }
+  });
+
   it("retrieves length-bucket + style-cohesive exemplars across distinct authors", async () => {
     const store = new RealTalkStore(":memory:");
     const styleId = "cohesive-ret";

@@ -20,6 +20,10 @@ curl -s -X POST http://127.0.0.1:8790/v1/chat/completions \
   in-flight work on 2026-12-12.
 - Judges stay at `reasoningEffort: "low"`; `catpaw-ide/*` and MiniMax-M4 are excluded.
 - Blind items are never inspected individually.
+- Branch discipline: the R2 resume (step 1) must run from `v7-general-human` @ `159d997`, which
+  is the prompt version the first 35 R2 drafts were written with. The R3 changes live on branch
+  `v7-r3` (implemented and offline-validated, not merged) and must not be checked out for any R2
+  command. Switch to `v7-r3` only for the R3 arm in step 3.
 
 ## Day 1
 

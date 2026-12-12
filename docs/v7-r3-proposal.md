@@ -1,10 +1,44 @@
 # v7 R3 proposal — second Dev iteration (generic, evidence-backed)
 
-Status: **proposal only**. No prompt, retrieval, or checker change from this document may be
-applied until the full R2 Dev evaluation (`dev/v7_r2_catpaw`, 90 bases, 4 cross-family judges) is
-complete and reported. R2 is Dev iteration 1; R3 is iteration 2 and is the last iteration allowed
-by the plan. Every item below is domain-agnostic and cross-author; nothing targets a single post,
-sentence, or account.
+Status: **implemented and offline-validated on branch `v7-r3`; NOT merged and NOT run.** The
+changes in Appendix A and A.7 are applied in that branch only. They must not be merged into
+`v7-general-human`, and no R3 arm may be generated, until the full R2 Dev evaluation
+(`dev/v7_r2_catpaw`, 90 bases, 4 cross-family judges) is complete and reported. R2 is Dev
+iteration 1; R3 is iteration 2 and is the last iteration allowed by the plan. Every item below is
+domain-agnostic and cross-author; nothing targets a single post, sentence, or account.
+
+## 0. Implementation status (2026-12-12, zero model calls)
+
+Branch `v7-r3` (from `v7-general-human` @ `159d997`), uncommitted-free and pushed, contains:
+
+- `packages/engine/src/prompts/en.ts`: A.1-A.6 applied verbatim to the quote and reply
+  `SHORT_POST_GENERAL_HUMAN_RULES` entries (writer rules, critic items (g)-(j) / (f)-(j), span
+  sentence). Quote and reply headers now read `(v7.2`; `original` is untouched at v7.1.
+- `packages/core/src/shortpost/index.ts`: the six measured signals as
+  `r3_quote_cta_checklist`, `r3_quote_firsthand_anecdote`, `r3_reply_empathy_script`,
+  `r3_reply_stock_solution`, `r3_reply_blanket_enthusiasm`, `r3_context_identifier_reuse` (>=2),
+  added to `SHORT_POST_GENERAL_HUMAN_EXTRA_RULES` for quote/reply. Patterns are identical to
+  `scripts/15_r3_signal_fp_probe.mjs`. `generic_second_beat` and `context_content_word_reuse`
+  are NOT implemented, as decided.
+- Tests: 6 new core cases and 1 new engine prompt case.
+
+Offline validation on this branch:
+
+- `pnpm build`, `pnpm typecheck`, `pnpm test` all exit 0.
+- `scripts/12_human_fp_audit.mjs`: universal human false-positive rate **1.906%** (30/1574,
+  gate <= 2%), hard redlines unchanged at 118 output-only `@`-mention rows. R3 itself accounts
+  for +2 rows (`r3_quote_firsthand_anecdote`, as measured). One extra `hype` row appears because
+  an R3 style signal now corroborates a lone weak signal; adding the R3 ids to
+  `NON_CORROBORATING_RULES` would restore 1.78% if headroom is ever needed.
+- `scripts/06_offline_prompt_audit.mjs`: 90 briefs, 27 prompt calls, **0 violations**.
+- AI-side sensitivity (same audit): on the 35 R2 drafts the new rules fire
+  `r3_quote_cta_checklist` 1, `r3_quote_firsthand_anecdote` 2, `r3_context_identifier_reuse` 1,
+  `r3_reply_stock_solution` 1, `r3_reply_blanket_enthusiasm` 1, `r3_reply_empathy_script` 1,
+  matching the probe's R2 column.
+
+Branch discipline while R2 is unfinished: R2 generation and evaluation must run from
+`v7-general-human` @ `159d997` (the prompts the first 35 R2 drafts were written with). Checking
+out `v7-r3` for the R2 resume would silently mix two prompt versions into one arm.
 
 ## 1. Evidence base
 
@@ -224,7 +258,7 @@ Two negative results worth keeping:
   needs the CatPaw judges. The 2026-12-12 CatPaw allocation is exhausted (verified by a single
   probe that returned the credit-hub exhaustion notice), so R2 cannot be completed today.
 
-## Appendix A — exact R3 prompt text (drafted, NOT applied)
+## Appendix A — exact R3 prompt text (applied on branch `v7-r3`, not merged)
 
 These strings are drafted against the current `SHORT_POST_GENERAL_HUMAN_RULES` shape in
 `packages/engine/src/prompts/en.ts` so the iteration is a review-and-apply step rather than a
