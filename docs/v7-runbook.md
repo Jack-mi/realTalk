@@ -20,6 +20,16 @@ curl -s -X POST http://127.0.0.1:8790/v1/chat/completions \
   in-flight work on 2026-12-12.
 - Judges stay at `reasoningEffort: "low"`; `catpaw-ide/*` and MiniMax-M4 are excluded.
 - Blind items are never inspected individually.
+- Branch discipline: the R2 resume (step 1) runs from `v7-general-human` @ `159d997`, the prompt
+  version the first 35 R2 drafts were written with. The R3 changes live on branch `v7-r3`
+  (implemented and offline-validated, not merged) and must not be checked out for any R2 command.
+  Switch to `v7-r3` only for the R3 arm in step 3.
+- The runners import the repo's built `dist`, so `pnpm build` is mandatory after every branch
+  switch and before any generation. Each arm records the `dist` hashes it was created with in
+  `arm_fingerprint.json`, and a resume on a different build exits 3 instead of silently mixing two
+  prompt or checker versions. `--fingerprint-only` records or verifies that fingerprint with zero
+  model calls; `--adopt-fingerprint` continues an arm on a new build on purpose and is never the
+  default. `dev/v7_r2_catpaw` is already fingerprinted to `v7-general-human` @ `159d997`.
 
 ## Day 1
 
