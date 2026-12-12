@@ -127,6 +127,7 @@ function resolveRegisterContext(profile: StyleProfile, channel?: Channel): Promp
   return {
     register,
     perspective: profile.perspective ?? "first_person",
+    synthesisMode: profile.synthesisMode,
     allowedSelfReferences: profile.calibration?.allowedSelfReferences ?? [],
   };
 }
@@ -250,7 +251,8 @@ export function resolveTargetLengthRange(params: {
     }
   }
   if (!stats || stats.p50 <= 0) return undefined;
-  const min = Math.max(25, Math.round(stats.p25));
+  const minFloor = params.channel === "x" ? 6 : 25;
+  const min = Math.max(minFloor, Math.round(stats.p25));
   const target = Math.max(min, Math.round(stats.p50));
   const max = Math.max(target, Math.round(stats.p75));
   return { min, target, max };
@@ -463,6 +465,8 @@ export async function runWriter(params: {
   titleOptions?: string[];
   subtitleOrDigest?: string;
   usage: TokenUsage;
+  model: string;
+  family: string;
 }> {
   const { brief, profile, exemplars, channelSpec, selectedAngle, retryFeedback, variantIndex } =
     params.input;
@@ -572,6 +576,8 @@ export async function runWriter(params: {
         input: res.usage.input + fixed.usage.input,
         output: res.usage.output + fixed.usage.output,
       },
+      model: fixed.model,
+      family: fixed.family,
     };
   }
 
@@ -580,6 +586,8 @@ export async function runWriter(params: {
     titleOptions: res.data.titleOptions,
     subtitleOrDigest: res.data.subtitleOrDigest,
     usage: res.usage,
+    model: res.model,
+    family: res.family,
   };
 }
 
@@ -794,7 +802,7 @@ export async function runSpanRewriter(params: {
   lang: Lang;
   compiled?: CompiledArtifact;
   shortPost?: ShortPostPromptContext;
-}): Promise<{ rawText: string; usage: TokenUsage }> {
+}): Promise<{ rawText: string; usage: TokenUsage; model: string; family: string }> {
   const track = getPromptTrack(params.lang);
   const regCtx = resolveRegisterContext(params.profile, params.channelSpec.channel);
   const isShortPostXEn =
@@ -871,7 +879,7 @@ export async function runSpanRewriter(params: {
     temperature: 0.45,
   });
 
-  return { rawText: res.data.rawText, usage: res.usage };
+  return { rawText: res.data.rawText, usage: res.usage, model: res.model, family: res.family };
 }
 
 export async function runCriticRevisionLoop(params: {
@@ -1839,6 +1847,7 @@ export class RealTalkEngine {
           limit: exemplarLimit,
           maxTokenBudget: 3600,
           targetLength: targetLengthRange?.target,
+          cohesiveStyle: channel === "x" && params.profile.synthesisMode === "general_human",
         });
 
         const maxAttempts = params.verify ? this.config.limits.maxRewriteAttempts : 1;
@@ -1847,8 +1856,10 @@ export class RealTalkEngine {
           const postKind: ShortPostKind =
             params.postKind ?? (params.quotedPost ? "quote" : "original");
           const sourceText = params.sourcePrompt ?? params.brief.thesis;
-          const maxWordsOverride =
-            postKind === "original"
+          const isGeneralHuman = params.profile.synthesisMode === "general_human";
+          const maxWordsOverride = isGeneralHuman
+            ? (targetLengthRange?.max ?? (postKind === "original" ? 65 : 40))
+            : postKind === "original"
               ? undefined
               : countShortPostWords(sourceText) >= 8
                 ? undefined
@@ -1877,6 +1888,10 @@ export class RealTalkEngine {
               contextText: params.quotedPost,
               maxWordsOverride,
               maxVariants: Math.max(3, params.numDrafts),
+              synthesisMode: params.profile.synthesisMode,
+              targetLengthRange,
+              profile: params.profile,
+              lang,
               deps: {
                 runWriterStep: ({ variantIndex: vIdx, shortPost }) =>
                   runWriter({
@@ -2430,12 +2445,13 @@ export class RealTalkEngine {
             limit: exemplarLimit,
             maxTokenBudget: 2400,
             targetLength: targetLengthRange?.target,
+            cohesiveStyle: profile.synthesisMode === "general_human",
           });
           if (item.lang === "en" && profile.register !== "formal_doc") {
             const pipeline = await executeShortPostVariantsPipeline({
               store: evalStore,
               styleId: targetStyleId!,
-              kind: item.sourcePost ? "quote" : "original",
+              kind: item.kind ?? (item.sourcePost ? "quote" : "original"),
               brief,
               exemplars,
               sourceText: item.spark,
@@ -2443,6 +2459,10 @@ export class RealTalkEngine {
               excludeTexts: [item.humanText],
               maxWordsOverride: targetLengthRange?.max ?? 45,
               maxVariants: 3,
+              synthesisMode: profile.synthesisMode,
+              targetLengthRange,
+              profile,
+              lang: item.lang,
               deps: {
                 runWriterStep: ({ variantIndex: vIdx, shortPost }) =>
                   runWriter({
@@ -2632,6 +2652,7 @@ export class RealTalkEngine {
       limit: exemplarLimit,
       maxTokenBudget: 2000,
       targetLength: replyLengthRange.target,
+      cohesiveStyle: profile.synthesisMode === "general_human",
     });
 
     if (lang === "en" && resolveRegisterContext(profile, "x").register !== "formal_doc") {
@@ -2647,6 +2668,10 @@ export class RealTalkEngine {
         contextText: req.sourcePost,
         maxWordsOverride: replyLengthRange.max,
         maxVariants: 3,
+        synthesisMode: profile.synthesisMode,
+        targetLengthRange: replyLengthRange,
+        profile,
+        lang,
         deps: {
           runWriterStep: ({ variantIndex: vIdx, shortPost }) =>
             runWriter({

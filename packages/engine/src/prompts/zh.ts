@@ -260,7 +260,20 @@ export const ZH_PROMPT_TRACK: PromptTrack = {
     ].join("\n");
   },
 
-  buildLineupJudgeSystem({ slotCount, register }) {
+  buildLineupJudgeSystem({ slotCount, register, evalMode, shortPostKind, hasContext }) {
+    if (evalMode === "general_human") {
+      const kindLabel = shortPostKind ? `X ${shortPostKind} 帖子` : "帖子";
+      const contextNote = hasContext
+        ? "每条候选均附带其真实引用或回复的原帖上下文，请重点结合上下文自然度（是否复述原帖、是否有泛泛夸奖起手或客服/助手腔）进行甄别。"
+        : "请仅依据真实人类写作质感与 AI 生成痕迹进行甄别。";
+      return [
+        "你是顶级法医级文体鉴定专家（forensic literary critic）。",
+        `下面有 ${slotCount} 条${kindLabel}样本（编号 0..${slotCount - 1}）。其中 ${slotCount - 1} 条来自不同的真实人类个人账号，只有 1 条是 AI 生成的。`,
+        "关键原则：真人样本来自不同作者，绝不要以“是否像同一个人写的”作为判断依据，而要聚焦真实人类语感、语用自然度与 AI 痕迹。",
+        contextNote,
+        `返回 JSON（先推理、最后给 pickedIndex）：{ "reason": "<简明理由>", "tells": [{ "dimension": string, "quote": string, "why": string, "severity": "fatal"|"major"|"minor" }], "indistinguishableIf": string, "pickedIndex": <整数 0..${slotCount - 1}> }。`,
+      ].join("\n");
+    }
     if (register === "formal_doc") {
       return [
         "你是顶级中文法医级文体鉴定专家（forensic literary critic），本次鉴定的文体为【正式结构化文档（formal_doc）】。",

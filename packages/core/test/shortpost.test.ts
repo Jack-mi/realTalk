@@ -99,6 +99,61 @@ describe("shortpost v6.1 deterministic checks", () => {
     expect(clean).toEqual([]);
   });
 
+  it("requires corroboration for a lone hype adjective or a lone conversational call to action", () => {
+    const allow = computeSurfaceAllowances(PLAIN_EXEMPLARS, "original");
+    const ctx = makeCtx();
+
+    // A single hype adjective in an otherwise plain post is ordinary human phrasing.
+    const loneHype = checkShortPost(
+      "the float32 scan on 14k rows is incredible for local latency",
+      allow,
+      ctx,
+    );
+    expect(loneHype.map((v) => v.rule)).not.toContain("hype");
+
+    // A single conversational ask is ordinary human phrasing too.
+    const loneCta = checkShortPost(
+      "swapped sqlite-vec for a float32 scan on 14k rows, try it on your own data",
+      allow,
+      ctx,
+    );
+    expect(loneCta.map((v) => v.rule)).not.toContain("cta");
+
+    // Two distinct promotional signal types corroborate each other.
+    const both = checkShortPost(
+      "incredible float32 scan on 14k rows, try it on your own data",
+      allow,
+      ctx,
+    );
+    const bothRules = both.map((v) => v.rule);
+    expect(bothRules).toContain("hype");
+    expect(bothRules).toContain("cta");
+
+    // Promotional formatting is a second signal type as well.
+    const promo = checkShortPost("🚀 incredible float32 scan on 14k rows #ai", allow, ctx);
+    expect(promo.map((v) => v.rule)).toContain("hype");
+
+    // Stacked hype is a tell on its own.
+    const stacked = checkShortPost("incredible and amazing float32 scan on 14k rows", allow, ctx);
+    expect(stacked.map((v) => v.rule)).toContain("hype");
+
+    // A lone promotional call to action still needs a second signal type.
+    const lonePromoCta = checkShortPost(
+      "float32 scan on 14k rows cut latency to 3ms, sign up for the benchmark",
+      allow,
+      ctx,
+    );
+    expect(lonePromoCta.map((v) => v.rule)).not.toContain("cta");
+
+    // Source-relationship rules must not promote a lone weak style signal.
+    const copiedSource = checkShortPost(
+      "swapped sqlite-vec for a float32 scan on 14k rows and latency dropped from 42ms to 3ms",
+      allow,
+      ctx,
+    );
+    expect(copiedSource.map((v) => v.rule)).not.toContain("hype");
+  });
+
   it("bans @-mentions and strips them cleanly", () => {
     const allow = computeSurfaceAllowances(PLAIN_EXEMPLARS, "original");
     const ctx = makeCtx();
@@ -295,5 +350,88 @@ describe("shortpost v6.1 deterministic checks", () => {
     expect(specs).toContain("3.5ms");
     expect(specs).toContain("Claude");
     expect(specs).toContain("Code");
+  });
+
+  it("supports general_human mode without source-layout mirroring and enforces universal pragmatics + anti-slop tie-break", () => {
+    const lowerSinglePara = [
+      { text: "funny how every cache bug disappears right when you add logging" },
+      { text: "spent two hours chasing a typo in a shell script" },
+      { text: "nothing beats a clean diff on a friday afternoon" },
+      { text: "still surprised how fast plain sqlite reads are" },
+    ];
+    const allow = computeSurfaceAllowances(lowerSinglePara, "quote", "Para one.\n\nPara two.", {
+      synthesisMode: "general_human",
+    });
+    // Must NOT mirror multi-paragraph source layout in general_human mode
+    expect(allow.multi_paragraph_allowed).toBe(false);
+    expect(allow.period_end_allowed).toBe(false);
+    expect(allow.lowercase_start_preferred).toBe(true);
+
+    const quoteCtx = makeCtx({
+      kind: "quote",
+      synthesisMode: "general_human",
+      source: "sqlite reads beat every remote cache here",
+      context: "We replaced Redis with local SQLite reads on 14k rows.",
+      maxWordsOverride: 25,
+      pack: {
+        source_specifics: ["sqlite", "14k"],
+        author_specifics: [],
+        specifics: ["sqlite", "14k", "Redis"],
+        author_posts: [],
+        context_text: "We replaced Redis with local SQLite reads on 14k rows.",
+      },
+    });
+    const quoteViol = checkShortPost(
+      "Great point! At the end of the day sqlite beats Redis every single time.",
+      allow,
+      quoteCtx,
+    ).map((v) => v.rule);
+    expect(quoteViol).toContain("v7_quote_praise_opener");
+    expect(quoteViol).toContain("v7_slogan_closer");
+    expect(quoteViol).toContain("v6_1_trailing_period");
+
+    const replyCtx = makeCtx({
+      kind: "reply",
+      synthesisMode: "general_human",
+      source: "local sqlite is fast enough for small tables",
+      context: "Should I run Redis for a 14k row lookup table?",
+      maxWordsOverride: 25,
+      pack: {
+        source_specifics: ["sqlite", "14k"],
+        author_specifics: [],
+        specifics: ["sqlite", "14k", "Redis"],
+        author_posts: [],
+        context_text: "Should I run Redis for a 14k row lookup table?",
+      },
+    });
+    const replyViol = checkShortPost(
+      "Great question! Thanks for sharing, happy to help with sqlite on 14k rows",
+      allow,
+      replyCtx,
+    ).map((v) => v.rule);
+    expect(replyViol).toContain("v7_reply_support_script");
+
+    // Original length cap enforced in general_human mode when maxWordsOverride is provided
+    const origCapCtx = makeCtx({
+      kind: "original",
+      synthesisMode: "general_human",
+      maxWordsOverride: 10,
+    });
+    const origTooLong = checkShortPost(
+      "one two three four five six seven eight nine ten eleven twelve float32",
+      allow,
+      origCapCtx,
+    ).map((v) => v.rule);
+    expect(origTooLong).toContain("length");
+
+    // Anti-slop tie-breaker beats variant order when distance to targetWords ties
+    const ranked = rankShortPostVariants(
+      [
+        { variant: 1, criticStatus: "PASS" as const, violations: [], words: 12, slopScore: 22 },
+        { variant: 2, criticStatus: "PASS" as const, violations: [], words: 12, slopScore: 0 },
+      ],
+      12,
+    );
+    expect(ranked[0]?.variant).toBe(2);
   });
 });

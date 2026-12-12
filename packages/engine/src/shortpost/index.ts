@@ -8,6 +8,7 @@ import {
   countShortPostWords,
   extractCleanSpecificsForPack,
   hasAtMentions,
+  type Lang,
   type MasterBrief,
   type RetrievedExemplar,
   rankShortPostVariants,
@@ -17,7 +18,9 @@ import {
   type ShortPostPromptContext,
   type ShortPostViolation,
   type StyleProfile,
+  type StyleSynthesisMode,
   type SurfaceAllowances,
+  scanAntiSlop,
   stripAtMentions,
   type TokenUsage,
 } from "@realtalk/core";
@@ -42,7 +45,35 @@ export function buildShortPostGroundingPack(params: {
   brief: MasterBrief;
   contextText?: string;
   excludeTexts?: readonly string[];
+  synthesisMode?: StyleSynthesisMode;
 }): ShortPostGroundingPack {
+  const briefSpecificsBlob = [
+    ...(params.brief.concreteFacts ?? []),
+    ...(params.brief.artifacts ?? []),
+    ...(params.brief.primaryQuotes ?? []),
+  ].join("\n");
+
+  const sourceSpecifics = [
+    ...new Set([
+      ...extractCleanSpecificsForPack(params.sourceText, true),
+      ...extractCleanSpecificsForPack(briefSpecificsBlob, false),
+    ]),
+  ].slice(0, 16);
+
+  if (params.synthesisMode === "general_human") {
+    const contextSpecifics = params.contextText
+      ? extractCleanSpecificsForPack(params.contextText, true).slice(0, 12)
+      : [];
+    const specifics = [...new Set([...sourceSpecifics, ...contextSpecifics])].slice(0, 24);
+    return {
+      source_specifics: sourceSpecifics,
+      author_specifics: [],
+      specifics,
+      author_posts: [],
+      context_text: params.contextText || undefined,
+    };
+  }
+
   const excluded = new Set(
     [params.sourceText, params.contextText ?? "", ...(params.excludeTexts ?? [])]
       .map((item) => item.trim())
@@ -79,18 +110,6 @@ export function buildShortPostGroundingPack(params: {
     text: stripAtMentions(doc.cleanText.slice(0, 400)),
   }));
 
-  const briefSpecificsBlob = [
-    ...(params.brief.concreteFacts ?? []),
-    ...(params.brief.artifacts ?? []),
-  ].join("\n");
-
-  const sourceSpecifics = [
-    ...new Set([
-      ...extractCleanSpecificsForPack(params.sourceText, true),
-      ...extractCleanSpecificsForPack(briefSpecificsBlob, false),
-    ]),
-  ].slice(0, 16);
-
   const authorSpecCounts = new Map<string, number>();
   const postBlob = authorPosts.map((post) => post.text).join("\n");
   for (const spec of extractCleanSpecificsForPack(postBlob, false)) {
@@ -116,32 +135,48 @@ export function buildShortPostGroundingPack(params: {
 
 export function formatShortPostExtraPrompt(ctx: ShortPostPromptContext): string {
   const parts: string[] = [];
+  const isGeneralHuman = ctx.synthesisMode === "general_human";
 
   if (ctx.allowances) {
-    parts.push(
-      `AUTHOR SURFACE ALLOWANCES (derived by code from the 4 EXEMPLARS only, NOT from the source post):\n${JSON.stringify(ctx.allowances)}`,
-    );
+    const header = isGeneralHuman
+      ? "SURFACE ALLOWANCES (derived by code from the 4 style-cohesive human EXEMPLARS; never mirror source layout):"
+      : "AUTHOR SURFACE ALLOWANCES (derived by code from the 4 EXEMPLARS only, NOT from the source post):";
+    parts.push(`${header}\n${JSON.stringify(ctx.allowances)}`);
   }
 
   if (ctx.groundingPack) {
     const pack = ctx.groundingPack;
-    const postsText =
-      pack.author_posts.length > 0
-        ? pack.author_posts
-            .map((post, idx) => `[${idx + 1}] ${post.text.replace(/\n+/g, " / ")}`)
-            .join("\n")
-        : "(none)";
-    const contextLabel = ctx.kind === "reply" ? "POST BEING REPLIED TO" : "QUOTED POST";
-    const packLines = [
-      "CONCRETE MATERIAL (v6.1; real data only: this author's other posts and extracted specifics. When SOURCE SPECIFICS is non-empty, anchor on 1-2 fitting specifics; if empty, stay plain on-topic):",
-      `SOURCE SPECIFICS: ${pack.source_specifics.join(" | ") || "(none)"}`,
-      `AUTHOR BACKGROUND SPECIFICS: ${pack.author_specifics.join(" | ") || "(none)"}`,
-      `AUTHOR'S OTHER POSTS (background only, do not copy or switch topic):\n${postsText}`,
-    ];
-    if (pack.context_text) {
-      packLines.push(`${contextLabel}: """${pack.context_text}"""`);
+    if (isGeneralHuman) {
+      const packLines = [
+        "GROUNDED SPECIFICS (use only facts, entities, and numbers from MASTER BRIEF or this block; never invent unseen names or metrics):",
+        `SOURCE SPECIFICS: ${pack.source_specifics.join(" | ") || "(none)"}`,
+      ];
+      if (pack.specifics.length > pack.source_specifics.length) {
+        const ctxOnly = pack.specifics.filter((s) => !pack.source_specifics.includes(s));
+        if (ctxOnly.length > 0) {
+          packLines.push(`CONTEXT SPECIFICS: ${ctxOnly.join(" | ")}`);
+        }
+      }
+      parts.push(packLines.join("\n"));
+    } else {
+      const postsText =
+        pack.author_posts.length > 0
+          ? pack.author_posts
+              .map((post, idx) => `[${idx + 1}] ${post.text.replace(/\n+/g, " / ")}`)
+              .join("\n")
+          : "(none)";
+      const contextLabel = ctx.kind === "reply" ? "POST BEING REPLIED TO" : "QUOTED POST";
+      const packLines = [
+        "CONCRETE MATERIAL (v6.1; real data only: this author's other posts and extracted specifics. When SOURCE SPECIFICS is non-empty, anchor on 1-2 fitting specifics; if empty, stay plain on-topic):",
+        `SOURCE SPECIFICS: ${pack.source_specifics.join(" | ") || "(none)"}`,
+        `AUTHOR BACKGROUND SPECIFICS: ${pack.author_specifics.join(" | ") || "(none)"}`,
+        `AUTHOR'S OTHER POSTS (background only, do not copy or switch topic):\n${postsText}`,
+      ];
+      if (pack.context_text) {
+        packLines.push(`${contextLabel}: """${pack.context_text}"""`);
+      }
+      parts.push(packLines.join("\n"));
     }
-    parts.push(packLines.join("\n"));
   }
 
   if (ctx.kind !== "original" && ctx.contextText) {
@@ -152,7 +187,16 @@ export function formatShortPostExtraPrompt(ctx: ShortPostPromptContext): string 
     parts.push(`${label}:\n"""${ctx.contextText}"""`);
   }
 
-  if (ctx.kind !== "original" && ctx.sourceWords !== undefined && ctx.hardMaxWords !== undefined) {
+  if (isGeneralHuman && ctx.hardMaxWords !== undefined) {
+    const targetNote = ctx.targetLengthRange
+      ? `TARGET LENGTH: ~${ctx.targetLengthRange.target} words (range ${ctx.targetLengthRange.min}–${ctx.targetLengthRange.max}). `
+      : "";
+    parts.push(`${targetNote}HARD MAX: ${ctx.hardMaxWords} words.`);
+  } else if (
+    ctx.kind !== "original" &&
+    ctx.sourceWords !== undefined &&
+    ctx.hardMaxWords !== undefined
+  ) {
     parts.push(
       `SOURCE COMMENTARY LENGTH: ${ctx.sourceWords} words. HARD MAX: ${ctx.hardMaxWords} words.`,
     );
@@ -171,6 +215,13 @@ export interface ShortPostVariantOutcome {
   violations: ShortPostViolation[];
   contextOverlapC3: number;
   words: number;
+  slopScore: number;
+  writerModel?: string;
+  writerFamily?: string;
+  criticModel?: string;
+  criticFamily?: string;
+  spanRewriteModel?: string;
+  spanRewriteFamily?: string;
   titleOptions?: string[];
   subtitleOrDigest?: string;
   usage: TokenUsage;
@@ -182,6 +233,8 @@ export interface ShortPostPipelineDeps {
     titleOptions?: string[];
     subtitleOrDigest?: string;
     usage: TokenUsage;
+    model?: string;
+    family?: string;
   }>;
   runCriticStep: (params: { draftText: string; shortPost: ShortPostPromptContext }) => Promise<{
     text: string;
@@ -189,13 +242,15 @@ export interface ShortPostPipelineDeps {
     rounds: number;
     remainingIssues: string[];
     usage: TokenUsage;
+    criticModel?: string;
+    criticFamily?: string;
   }>;
   runSpanRewriteStep: (params: {
     draftText: string;
     issues: string[];
     flaggedSpans: Array<{ quote: string; issue: string }>;
     shortPost: ShortPostPromptContext;
-  }) => Promise<{ rawText: string; usage: TokenUsage }>;
+  }) => Promise<{ rawText: string; usage: TokenUsage; model?: string; family?: string }>;
 }
 
 export async function executeShortPostVariantsPipeline(params: {
@@ -209,6 +264,10 @@ export async function executeShortPostVariantsPipeline(params: {
   excludeTexts?: readonly string[];
   maxWordsOverride?: number;
   maxVariants?: number;
+  synthesisMode?: StyleSynthesisMode;
+  targetLengthRange?: { min: number; target: number; max: number };
+  profile?: StyleProfile;
+  lang?: Lang;
   deps: ShortPostPipelineDeps;
 }): Promise<{
   ranked: ShortPostVariantOutcome[];
@@ -217,7 +276,11 @@ export async function executeShortPostVariantsPipeline(params: {
   groundingPack: ShortPostGroundingPack;
   totalUsage: TokenUsage;
 }> {
-  const allowances = computeSurfaceAllowances(params.exemplars, params.kind, params.sourceText);
+  const synthesisMode: StyleSynthesisMode =
+    params.synthesisMode ?? params.profile?.synthesisMode ?? "single_author";
+  const allowances = computeSurfaceAllowances(params.exemplars, params.kind, params.sourceText, {
+    synthesisMode,
+  });
   const groundingPack = buildShortPostGroundingPack({
     store: params.store,
     styleId: params.styleId,
@@ -225,28 +288,36 @@ export async function executeShortPostVariantsPipeline(params: {
     brief: params.brief,
     contextText: params.contextText,
     excludeTexts: [...(params.excludeTexts ?? []), ...params.exemplars.map((ex) => ex.text)],
+    synthesisMode,
   });
 
   const sourceWords = countShortPostWords(params.sourceText);
   const hardMaxWords =
-    params.maxWordsOverride ?? Math.max(Math.round(1.25 * sourceWords), sourceWords + 3);
+    params.maxWordsOverride ??
+    (synthesisMode === "general_human" && params.targetLengthRange
+      ? params.targetLengthRange.max
+      : Math.max(Math.round(1.25 * sourceWords), sourceWords + 3));
 
   const shortPostCtx: ShortPostPromptContext = {
     kind: params.kind,
+    synthesisMode,
     allowances,
     groundingPack,
     contextText: params.contextText,
     sourceWords,
     hardMaxWords,
+    targetLengthRange: params.targetLengthRange,
   };
 
   const checkCtx: ShortPostCheckContext = {
     kind: params.kind,
+    synthesisMode,
     briefJson: JSON.stringify(params.brief),
     source: params.sourceText,
     context: params.contextText,
     pack: groundingPack,
-    maxWordsOverride: params.maxWordsOverride,
+    maxWordsOverride:
+      params.maxWordsOverride ?? (synthesisMode === "general_human" ? hardMaxWords : undefined),
   };
 
   const variantCount = Math.max(1, params.maxVariants ?? 3);
@@ -263,6 +334,8 @@ export async function executeShortPostVariantsPipeline(params: {
         shortPost: shortPostCtx,
       });
       let variantUsage = addTokenUsage(drafted.usage, critic.usage);
+      let spanRewriteModel: string | undefined;
+      let spanRewriteFamily: string | undefined;
 
       let text = critic.text;
       const violationsAfterCritic = checkShortPost(text, allowances, checkCtx);
@@ -276,6 +349,8 @@ export async function executeShortPostVariantsPipeline(params: {
           shortPost: shortPostCtx,
         });
         variantUsage = addTokenUsage(variantUsage, rewritten.usage);
+        spanRewriteModel = rewritten.model;
+        spanRewriteFamily = rewritten.family;
         if (rewritten.rawText.trim()) {
           text = rewritten.rawText;
         }
@@ -289,6 +364,12 @@ export async function executeShortPostVariantsPipeline(params: {
       const contextOverlapC3 = params.contextText
         ? computeTokenOverlap(text, params.contextText).c3
         : 0;
+      const slopScore = scanAntiSlop({
+        text,
+        lang: params.lang ?? "en",
+        channel: "x",
+        profile: params.profile,
+      }).reduce((score, finding) => score + (finding.severity === "block" ? 18 : 7), 0);
 
       return {
         variant,
@@ -300,6 +381,13 @@ export async function executeShortPostVariantsPipeline(params: {
         violations,
         contextOverlapC3,
         words: countShortPostWords(text),
+        slopScore,
+        writerModel: drafted.model,
+        writerFamily: drafted.family,
+        criticModel: critic.criticModel,
+        criticFamily: critic.criticFamily,
+        spanRewriteModel,
+        spanRewriteFamily,
         titleOptions: drafted.titleOptions,
         subtitleOrDigest: drafted.subtitleOrDigest,
         usage: variantUsage,
@@ -307,7 +395,8 @@ export async function executeShortPostVariantsPipeline(params: {
     }),
   );
 
-  const ranked = rankShortPostVariants(outcomes, sourceWords);
+  const rankingTargetWords = params.targetLengthRange?.target ?? sourceWords;
+  const ranked = rankShortPostVariants(outcomes, rankingTargetWords);
   const totalUsage = ranked.reduce<TokenUsage>((acc, item) => addTokenUsage(acc, item.usage), {
     input: 0,
     output: 0,

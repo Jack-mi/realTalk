@@ -1,7 +1,12 @@
 import { getDefaultConfig, type RealTalkConfig, RealTalkError } from "@realtalk/core";
 import { describe, expect, it } from "vitest";
+import {
+  HttpLlmClient,
+  ingestSamples,
+  LlmConcurrencyLimiter,
+  RealTalkStore,
+} from "../src/index.js";
 import { extractJsonFromText } from "../src/llm/index.js";
-import { HttpLlmClient, ingestSamples, RealTalkStore } from "../src/index.js";
 
 function makeConfig(providerType: "openai" | "google-gemini" | "openrouter"): RealTalkConfig {
   const cfg = getDefaultConfig("/tmp/rt-http-test");
@@ -116,7 +121,7 @@ describe("HttpLlmClient (openai / google-gemini / openrouter) & network ingestor
         );
       },
     });
-      const gmText = await geminiClient.generateText({ role: "writer", system: "s", prompt: "p" });
+    const gmText = await geminiClient.generateText({ role: "writer", system: "s", prompt: "p" });
     expect(gmText.text).toBe("gemini reply");
     const gmEmb = await geminiClient.embed(["hello"]);
     expect(gmEmb[0]).toEqual([0.5, 0.5, 0.5, 0.5]);
@@ -140,7 +145,9 @@ describe("HttpLlmClient (openai / google-gemini / openrouter) & network ingestor
         hitUrls.push(url);
         if (url.endsWith("/chat/completions")) {
           return new Response(
-            JSON.stringify({ error: { message: "input is required", type: "invalid_request_error" } }),
+            JSON.stringify({
+              error: { message: "input is required", type: "invalid_request_error" },
+            }),
             { status: 400 },
           );
         }
@@ -182,6 +189,88 @@ describe("HttpLlmClient (openai / google-gemini / openrouter) & network ingestor
       client.generateText({ role: "writer", system: "s", prompt: "p" }),
     ).rejects.toMatchObject({ code: "LLM_RATE_LIMITED" });
     expect(attempts).toBe(3);
+  });
+
+  it.each(["chat", "responses"] as const)(
+    "stops immediately when an HTTP 200 %s body contains quota exhaustion",
+    async (apiMode) => {
+      let attempts = 0;
+      const cfg = makeConfig("openai");
+      cfg.providers.p!.apiMode = apiMode;
+      const client = new HttpLlmClient(cfg, {
+        env: { TEST_API_KEY: "sk-test" },
+        retryBaseMs: 1,
+        fetchImpl: async () => {
+          attempts += 1;
+          const content = "您的2026-12-12额度已使用完毕，当前剩余额度为 0。";
+          return new Response(
+            JSON.stringify(
+              apiMode === "chat"
+                ? { choices: [{ message: { content } }] }
+                : { output_text: content },
+            ),
+            { status: 200 },
+          );
+        },
+      });
+
+      await expect(
+        client.generateText({ role: "writer", system: "s", prompt: "p" }),
+      ).rejects.toMatchObject({
+        code: "LLM_RATE_LIMITED",
+        details: { quotaExhausted: true, status: 200 },
+      });
+      expect(attempts).toBe(1);
+    },
+  );
+
+  it("retries HTTP 200 Responses stream failures as transient upstream errors", async () => {
+    let attempts = 0;
+    const cfg = makeConfig("openai");
+    cfg.providers.p!.apiMode = "responses";
+    cfg.providers.p!.stream = true;
+    const client = new HttpLlmClient(cfg, {
+      env: { TEST_API_KEY: "sk-test" },
+      retryBaseMs: 1,
+      fetchImpl: async () => {
+        attempts += 1;
+        return new Response(
+          'data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"upstream rate limited"}}}\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+
+    await expect(
+      client.generateText({ role: "writer", system: "s", prompt: "p" }),
+    ).rejects.toMatchObject({ code: "LLM_RATE_LIMITED" });
+    expect(attempts).toBe(3);
+  });
+
+  it("stops immediately on quota exhaustion inside an HTTP 200 Responses stream", async () => {
+    let attempts = 0;
+    const cfg = makeConfig("openai");
+    cfg.providers.p!.apiMode = "responses";
+    cfg.providers.p!.stream = true;
+    const client = new HttpLlmClient(cfg, {
+      env: { TEST_API_KEY: "sk-test" },
+      retryBaseMs: 1,
+      fetchImpl: async () => {
+        attempts += 1;
+        return new Response(
+          'data: {"type":"response.failed","response":{"error":{"code":"insufficient_quota","message":"remaining quota is 0"}}}\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+
+    await expect(
+      client.generateText({ role: "writer", system: "s", prompt: "p" }),
+    ).rejects.toMatchObject({
+      code: "LLM_RATE_LIMITED",
+      details: { quotaExhausted: true, status: 200 },
+    });
+    expect(attempts).toBe(1);
   });
 
   it("ingests --url, --rss, and incremental --site while blocking SSRF redirects", async () => {
@@ -279,5 +368,60 @@ describe("extractJsonFromText", () => {
   it("still unwraps a reply that is entirely fenced", () => {
     const parsed = extractJsonFromText('```json\n{"ok":true}\n```') as { ok: boolean };
     expect(parsed.ok).toBe(true);
+  });
+});
+
+describe("LlmConcurrencyLimiter", () => {
+  it("caps real in-flight operations and downshifts after repeated protocol failures", async () => {
+    const changes: Array<{ from: number; to: number; reason: string }> = [];
+    const limiter = new LlmConcurrencyLimiter({
+      levels: [3, 2, 1],
+      failureThreshold: 2,
+      onChange: (change) => changes.push(change),
+    });
+    let active = 0;
+    let maxActive = 0;
+    let maxActiveAfterDownshift = 0;
+
+    await Promise.all(
+      Array.from({ length: 6 }, (_, index) =>
+        limiter.run(async ({ reportFailure }) => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          // Task 3 may already have started at the old limit before the downshift.
+          if (index >= 4) maxActiveAfterDownshift = Math.max(maxActiveAfterDownshift, active);
+          await new Promise((resolve) => setTimeout(resolve, index < 2 ? 1 : 20));
+          active -= 1;
+          if (index < 2) reportFailure("invalid_json_or_schema");
+          return index;
+        }),
+      ),
+    );
+
+    expect(maxActive).toBe(3);
+    expect(changes).toEqual([
+      { from: 3, to: 2, reason: "invalid_json_or_schema", failuresAtLevel: 2 },
+    ]);
+    expect(maxActiveAfterDownshift).toBe(2);
+    expect(limiter.state).toMatchObject({ limit: 2, inFlight: 0, queued: 0 });
+  });
+
+  it("does not downshift on quota exhaustion", async () => {
+    const changes: unknown[] = [];
+    const limiter = new LlmConcurrencyLimiter({
+      levels: [2, 1],
+      failureThreshold: 1,
+      onChange: (change) => changes.push(change),
+    });
+
+    await expect(
+      limiter.run(async () => {
+        throw new RealTalkError("LLM_RATE_LIMITED", "remaining quota is 0", {
+          quotaExhausted: true,
+        });
+      }),
+    ).rejects.toMatchObject({ code: "LLM_RATE_LIMITED" });
+    expect(changes).toEqual([]);
+    expect(limiter.currentLimit).toBe(2);
   });
 });

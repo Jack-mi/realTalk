@@ -4,14 +4,17 @@ import type {
   CompiledArtifact,
   DocLengthStats,
   Lang,
+  LineupEvalMode,
   ShortPostKind,
   StylePerspective,
   StyleRegister,
+  StyleSynthesisMode,
 } from "@realtalk/core";
 
 export interface PromptRegisterContext {
   register?: StyleRegister;
   perspective?: StylePerspective;
+  synthesisMode?: StyleSynthesisMode;
   allowedSelfReferences?: string[];
   shortPostKind?: ShortPostKind;
 }
@@ -72,7 +75,13 @@ export interface PromptTrack {
 
   buildTopEditorSystem(): string;
 
-  buildLineupJudgeSystem(params: { slotCount: number } & PromptRegisterContext): string;
+  buildLineupJudgeSystem(
+    params: {
+      slotCount: number;
+      evalMode?: LineupEvalMode;
+      hasContext?: boolean;
+    } & PromptRegisterContext,
+  ): string;
   buildRubricSystem(ctx?: PromptRegisterContext): string;
   buildFidelitySystem(): string;
 }

@@ -1,11 +1,15 @@
 import {
   type Channel,
+  countShortPostWords,
+  endsWithPeriod,
+  isMultiParagraph,
   type Lang,
   type LlmClient,
   measureTextUnits,
   type RealTalkConfig,
   type RetrievalService,
   type RetrievedExemplar,
+  startsWithLowercase,
   tokenizeForFts,
 } from "@realtalk/core";
 import type { RealTalkStore } from "../store/index.js";
@@ -63,6 +67,44 @@ function textBagSimilarity(a: string, b: string, lang: Lang): number {
   return inter / (setA.size + setB.size - inter);
 }
 
+type ShortPostLengthBucket = "short" | "medium" | "long";
+
+export function classifyShortPostLengthBucket(words: number): ShortPostLengthBucket {
+  if (words <= 20) return "short";
+  if (words <= 55) return "medium";
+  return "long";
+}
+
+function extractExemplarStyleSignature(text: string): {
+  bucket: ShortPostLengthBucket;
+  startsLower: boolean;
+  multiPara: boolean;
+  endsPeriod: boolean;
+} {
+  return {
+    bucket: classifyShortPostLengthBucket(countShortPostWords(text)),
+    startsLower: startsWithLowercase(text),
+    multiPara: isMultiParagraph(text),
+    endsPeriod: endsWithPeriod(text),
+  };
+}
+
+function extractAuthorKey(sourceLabel: string): string | undefined {
+  const match = sourceLabel.match(/^([a-z0-9_]+)__/i) ?? sourceLabel.match(/^@?([a-z0-9_]+):/i);
+  return match?.[1]?.toLowerCase();
+}
+
+function computeStyleCohesionBonus(
+  anchor: ReturnType<typeof extractExemplarStyleSignature>,
+  cand: ReturnType<typeof extractExemplarStyleSignature>,
+): number {
+  let score = 0;
+  if (anchor.bucket === cand.bucket) score += 0.45;
+  if (anchor.startsLower === cand.startsLower) score += 0.25;
+  if (anchor.multiPara === cand.multiPara) score += 0.2;
+  if (anchor.endsPeriod === cand.endsPeriod) score += 0.1;
+  return score;
+}
 /**
  * Index all non-held-out chunks for a style into `chunk_embeddings` + `chunks_vec`.
  */
@@ -127,6 +169,7 @@ export class SqliteRetrievalService implements RetrievalService {
     limit?: number;
     maxTokenBudget?: number;
     targetLength?: number;
+    cohesiveStyle?: boolean;
   }): Promise<RetrievedExemplar[]> {
     this.store.requireStyle(params.styleId);
     const limit = params.limit ?? 5;
@@ -292,26 +335,36 @@ export class SqliteRetrievalService implements RetrievalService {
 
     // Apply soft length-affinity boost when targetLength is specified
     if (params.targetLength && params.targetLength > 0) {
+      const targetBucket = params.cohesiveStyle
+        ? classifyShortPostLengthBucket(params.targetLength)
+        : undefined;
       for (const entry of candidatePool.values()) {
         const m = measureTextUnits(entry.row.text);
         const len = params.lang === "zh" ? m.zhEquivalentUnits : m.latinWords;
         const ratio = Math.max(len, 1) / params.targetLength;
         const logDist = Math.abs(Math.log(ratio));
         // Gentle boost (up to +15%) for exemplars matching the target post's length regime
-        const affinity = 1 + 0.15 * Math.exp(-logDist * logDist);
-        entry.rrfScore *= affinity;
+        const affinity = 1 + (params.cohesiveStyle ? 0.35 : 0.15) * Math.exp(-logDist * logDist);
+        const bucketBoost =
+          targetBucket &&
+          classifyShortPostLengthBucket(countShortPostWords(entry.row.text)) === targetBucket
+            ? 1.25
+            : 1.0;
+        entry.rrfScore *= affinity * bucketBoost;
       }
     }
 
     const pool = [...candidatePool.values()].sort((a, b) => b.rrfScore - a.rrfScore);
     const picked: RetrievedExemplar[] = [];
     const seenDocIds = new Set<string>();
+    const seenAuthors = new Set<string>();
     let usedTokens = 0;
 
     if (pool.length > 0) {
       const maxRrf = pool[0]!.rrfScore || 1;
       const remaining = [...pool];
       const lambda = 0.7;
+      let anchorSig: ReturnType<typeof extractExemplarStyleSignature> | undefined;
 
       while (remaining.length > 0 && picked.length < limit) {
         let bestIdx = -1;
@@ -332,7 +385,14 @@ export class SqliteRetrievalService implements RetrievalService {
                 : textBagSimilarity(cand.row.text, chosen.text, params.lang);
             if (sim > maxRedundancy) maxRedundancy = sim;
           }
-          const mmr = lambda * rel - (1 - lambda) * maxRedundancy;
+          let mmr = lambda * rel - (1 - lambda) * maxRedundancy;
+          if (params.cohesiveStyle && anchorSig) {
+            const candSig = extractExemplarStyleSignature(cand.row.text);
+            const cohesion = computeStyleCohesionBonus(anchorSig, candSig);
+            const candAuthor = extractAuthorKey(cand.row.sourceLabel);
+            const authorDiversityPenalty = candAuthor && seenAuthors.has(candAuthor) ? 0.12 : 0;
+            mmr = 0.45 * rel + 0.4 * cohesion - 0.15 * maxRedundancy - authorDiversityPenalty;
+          }
           if (mmr > bestMmr) {
             bestMmr = mmr;
             bestIdx = i;
@@ -345,6 +405,11 @@ export class SqliteRetrievalService implements RetrievalService {
         if (picked.length > 0 && usedTokens + cost > maxTokenBudget) continue;
 
         seenDocIds.add(chosen.row.documentId);
+        const chosenAuthor = extractAuthorKey(chosen.row.sourceLabel);
+        if (chosenAuthor) seenAuthors.add(chosenAuthor);
+        if (params.cohesiveStyle && !anchorSig) {
+          anchorSig = extractExemplarStyleSignature(chosen.row.text);
+        }
         usedTokens += cost;
         picked.push({
           chunkId: chosen.row.chunkId,

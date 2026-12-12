@@ -1,7 +1,7 @@
 import {
-  calibrateStyleFromCorpus,
   type Channel,
   type ChannelStyleOverride,
+  calibrateStyleFromCorpus,
   computeDocLengthStats,
   computeEnMeasurements,
   computeMeasurementsBundle,
@@ -13,6 +13,7 @@ import {
   RealTalkError,
   type StyleProfile,
   type StyleRegister,
+  type StyleSynthesisMode,
   VoiceDimensionsSchema,
 } from "@realtalk/core";
 import { z } from "zod";
@@ -269,6 +270,7 @@ async function computeChannelOverrides(params: {
 
 export interface SynthesizeStyleOptions {
   register?: "auto" | StyleRegister;
+  mode?: StyleSynthesisMode;
 }
 
 export async function synthesizeStyleProfile(
@@ -314,9 +316,11 @@ export async function synthesizeStyleProfile(
   const track = getPromptTrack(primaryLang);
 
   const batches = buildExcerptBatches(trainDocs, 8_000, 36_000);
+  const synthesisMode: StyleSynthesisMode = options.mode ?? "single_author";
   const systemPrompt = track.buildProfileSynthesizeSystem({
     register: calibrated.register,
     perspective: calibrated.perspective,
+    synthesisMode,
     allowedSelfReferences: calibrated.calibration.allowedSelfReferences,
   });
 
@@ -415,9 +419,9 @@ export async function synthesizeStyleProfile(
 
   const zeroUsageAvoid = mineZeroUsageAvoidWords(trainDocs);
   const exemptSet = new Set(calibrated.calibration.exemptTerms);
-  const mergedAvoid = [
-    ...new Set([...synthesized.lexicon.avoid, ...zeroUsageAvoid]),
-  ].filter((w) => !exemptSet.has(w));
+  const mergedAvoid = [...new Set([...synthesized.lexicon.avoid, ...zeroUsageAvoid])].filter(
+    (w) => !exemptSet.has(w),
+  );
   const channelOverrides = await computeChannelOverrides({
     llm,
     authorName: style.name,
@@ -438,7 +442,7 @@ export async function synthesizeStyleProfile(
     },
     voice: synthesized.voice,
     lexicon: {
-      signature: synthesized.lexicon.signature,
+      signature: synthesisMode === "general_human" ? [] : synthesized.lexicon.signature,
       preferred: synthesized.lexicon.preferred,
       avoid: mergedAvoid,
     },
@@ -446,6 +450,7 @@ export async function synthesizeStyleProfile(
     styleGuideMarkdown: synthesized.styleGuideMarkdown,
     register: calibrated.register,
     perspective: calibrated.perspective,
+    synthesisMode,
     calibration: calibrated.calibration,
     structuralFingerprint: synthesized.structuralFingerprint,
     channelOverrides: Object.keys(channelOverrides).length > 0 ? channelOverrides : undefined,

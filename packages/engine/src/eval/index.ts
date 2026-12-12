@@ -191,6 +191,8 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     shuffles: number;
     lang: Lang;
     register?: StyleRegister;
+    evalMode?: "same_author" | "general_human";
+    shortPostKind?: "original" | "quote" | "reply";
     rng?: () => number;
   }): Promise<NonNullable<QualityReport["lineup"]>> {
     const nDistractors = params.distractors.length;
@@ -218,6 +220,8 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
             system: getPromptTrack(params.lang).buildLineupJudgeSystem({
               slotCount: slots.length,
               register: params.register,
+              evalMode: params.evalMode,
+              shortPostKind: params.shortPostKind,
             }),
             prompt: formattedSlots,
             schema: LineupJudgmentSchema,
@@ -268,6 +272,8 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     lang: Lang;
     channel: Channel;
     register?: StyleRegister;
+    evalMode?: "same_author" | "general_human";
+    shortPostKind?: "original" | "quote" | "reply";
     excludeDocumentIds?: string[];
     shuffles?: number;
     rng?: () => number;
@@ -282,7 +288,9 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
     const judgeSameFamily = roles.judgeSameFamily;
     const profile = this.store.getActiveProfile(params.styleId);
     const effectiveRegister: StyleRegister =
-      params.register ?? profile?.register ?? (params.channel === "doc" ? "formal_doc" : "editorial");
+      params.register ??
+      profile?.register ??
+      (params.channel === "doc" ? "formal_doc" : "editorial");
 
     if (judgeSameFamily) {
       warnings.push(
@@ -384,6 +392,8 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       shuffles,
       lang: params.lang,
       register: effectiveRegister,
+      evalMode: params.evalMode,
+      shortPostKind: params.shortPostKind,
       rng: params.rng,
     });
 
@@ -399,6 +409,8 @@ export class SqliteBlindLineupJudge implements BlindLineupJudge {
       shuffles,
       lang: params.lang,
       register: effectiveRegister,
+      evalMode: params.evalMode,
+      shortPostKind: params.shortPostKind,
       rng: params.rng,
     });
 
@@ -608,7 +620,7 @@ export async function buildBackTranslationEvalDataset(params: {
         const docLang = doc.lang as Lang;
         const docChannel = (doc.channel as Channel | null) ?? defaultChannel;
         const docRegister: StyleRegister =
-          docChannel === "doc" ? "formal_doc" : profile?.register ?? "editorial";
+          docChannel === "doc" ? "formal_doc" : (profile?.register ?? "editorial");
         const res = await params.llm.generateObject({
           role: "fast",
           system: getPromptTrack(docLang).buildBriefExtractorSystem({ register: docRegister }),
@@ -1159,3 +1171,6 @@ export async function runShortPostEval(deps: ShortPostEvalDeps): Promise<ShortPo
     items: results,
   };
 }
+
+export * from "./multi-judge.js";
+export * from "./paired-decision.js";

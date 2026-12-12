@@ -397,7 +397,7 @@ describe("v6.1 short-post pipeline", () => {
     store.close();
   });
 
-  it("falls back from catpaw-cli/gemini-4-neon to friday/gemini-4-neon on quota exhaustion, but retries transient 429s", async () => {
+  it("stops immediately on quota exhaustion without retrying or switching to Friday, but retries transient 429s", async () => {
     const baseConfig = (): RealTalkConfig => {
       const cfg = getDefaultConfig("/tmp/rt-quota-test");
       cfg.providers = {
@@ -439,15 +439,18 @@ describe("v6.1 short-post pipeline", () => {
       },
     });
 
-    const res = await quotaClient.generateObject<{ rawText: string }>({
-      role: "writer",
-      system: "sys",
-      prompt: "hi",
+    await expect(
+      quotaClient.generateObject<{ rawText: string }>({
+        role: "writer",
+        system: "sys",
+        prompt: "hi",
+      }),
+    ).rejects.toMatchObject({
+      code: "LLM_RATE_LIMITED",
+      details: { quotaExhausted: true },
     });
-    expect(res.data.rawText).toBe("ok via friday");
     expect(seenQuotaRequests).toEqual([
       { url: "https://catpaw.invalid/v1/chat/completions", model: "catpaw-cli/gemini-4-neon" },
-      { url: "https://friday.invalid/v1/chat/completions", model: "friday/gemini-4-neon" },
     ]);
 
     let transientCalls = 0;

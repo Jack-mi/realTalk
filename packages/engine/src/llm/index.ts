@@ -18,6 +18,39 @@ import type { RealTalkStore } from "../store/index.js";
 const QUOTA_EXHAUSTED_RE =
   /额度已使用完毕|当前剩余额度为\s*0|额度已用完|insufficient_quota|quota_exceeded|daily quota/i;
 
+function isQuotaExhaustedError(err: unknown): boolean {
+  return (
+    (err instanceof RealTalkError && err.details?.quotaExhausted === true) ||
+    (err instanceof Error && QUOTA_EXHAUSTED_RE.test(err.message))
+  );
+}
+
+function extractResponsesSseFailure(raw: string): { code?: string; message: string } | undefined {
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    try {
+      const event = JSON.parse(data) as {
+        type?: string;
+        code?: string;
+        message?: string;
+        error?: { code?: string; message?: string };
+        response?: { error?: { code?: string; message?: string } };
+      };
+      if (event.type !== "response.failed" && event.type !== "error") continue;
+      const error = event.response?.error ?? event.error;
+      return {
+        code: error?.code ?? event.code,
+        message:
+          error?.message ?? event.message ?? "Responses stream failed without an error message",
+      };
+    } catch {}
+  }
+  return undefined;
+}
+
 export function extractJsonFromText(raw: string): unknown {
   const trimmed = raw.trim();
   // Only unwrap a fence that wraps the whole reply; a ```bash block inside a JSON
@@ -154,6 +187,130 @@ function describeJsonFailure(err: unknown): string {
   return parseError ? `${message} (${parseError})` : message;
 }
 
+export interface LlmConcurrencyChange {
+  from: number;
+  to: number;
+  reason: string;
+  failuresAtLevel: number;
+}
+
+export interface LlmConcurrencyLimiterOptions {
+  levels: readonly number[];
+  failureThreshold?: number;
+  onChange?: (change: LlmConcurrencyChange) => void;
+}
+
+/**
+ * Caps real in-flight LLM operations across nested pipelines. A base-level pool is not enough:
+ * one short-post base can fan out into several writer/critic calls, so the limiter belongs around
+ * each logical generateText/generateObject operation.
+ */
+export class LlmConcurrencyLimiter {
+  private readonly levels: number[];
+  private readonly failureThreshold: number;
+  private readonly onChange?: (change: LlmConcurrencyChange) => void;
+  private readonly waiters: Array<() => void> = [];
+  private levelIndex = 0;
+  private inFlight = 0;
+  private failuresAtLevel = 0;
+
+  constructor(options: LlmConcurrencyLimiterOptions) {
+    const levels = [
+      ...new Set(
+        options.levels
+          .map((level) => Number(level))
+          .filter((level) => Number.isInteger(level) && level > 0),
+      ),
+    ];
+    if (levels.length === 0) {
+      throw new RealTalkError(
+        "VALIDATION_ERROR",
+        "LLM concurrency levels must contain at least one positive integer",
+      );
+    }
+    this.levels = levels;
+    this.failureThreshold = Math.max(1, Math.floor(options.failureThreshold ?? 4));
+    this.onChange = options.onChange;
+  }
+
+  get currentLimit(): number {
+    return this.levels[this.levelIndex]!;
+  }
+
+  get state(): { limit: number; inFlight: number; queued: number; levelIndex: number } {
+    return {
+      limit: this.currentLimit,
+      inFlight: this.inFlight,
+      queued: this.waiters.length,
+      levelIndex: this.levelIndex,
+    };
+  }
+
+  private pump(): void {
+    while (this.waiters.length > 0 && this.inFlight < this.currentLimit) {
+      const resume = this.waiters.shift()!;
+      this.inFlight += 1;
+      resume();
+    }
+  }
+
+  private async acquire(): Promise<void> {
+    if (this.inFlight < this.currentLimit) {
+      this.inFlight += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => this.waiters.push(resolve));
+  }
+
+  private release(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    this.pump();
+  }
+
+  private noteFailure(reason: string): void {
+    this.failuresAtLevel += 1;
+    if (this.failuresAtLevel < this.failureThreshold) return;
+    if (this.levelIndex >= this.levels.length - 1) return;
+    const from = this.currentLimit;
+    this.levelIndex += 1;
+    this.failuresAtLevel = 0;
+    this.onChange?.({
+      from,
+      to: this.currentLimit,
+      reason,
+      failuresAtLevel: this.failureThreshold,
+    });
+  }
+
+  async run<T>(
+    task: (context: { reportFailure: (reason: string) => void }) => Promise<T>,
+  ): Promise<T> {
+    await this.acquire();
+    let failureReason: string | undefined;
+    const reportFailure = (reason: string): void => {
+      failureReason ??= reason;
+    };
+    try {
+      return await task({ reportFailure });
+    } catch (err) {
+      if (!failureReason && !isQuotaExhaustedError(err)) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (
+          /rate.?limit|429|502|503|504|upstream|temporar|timeout|timed out|aborted|ECONNRESET/i.test(
+            message,
+          )
+        ) {
+          failureReason = "capacity";
+        }
+      }
+      throw err;
+    } finally {
+      if (failureReason) this.noteFailure(failureReason);
+      this.release();
+    }
+  }
+}
+
 export class HttpLlmClient implements LlmClient {
   private readonly env: NodeJS.ProcessEnv;
   private readonly fetchImpl: typeof fetch;
@@ -162,7 +319,8 @@ export class HttpLlmClient implements LlmClient {
   private readonly requestTimeoutMs: number;
   private readonly store?: RealTalkStore;
   private readonly operationLabel: string;
-  private writerQuotaExhausted = false;
+  private readonly rpmTimestamps = new Map<string, number[]>();
+  private readonly concurrency?: LlmConcurrencyLimiter;
 
   constructor(
     private readonly config: RealTalkConfig,
@@ -173,6 +331,9 @@ export class HttpLlmClient implements LlmClient {
       requestTimeoutMs?: number;
       store?: RealTalkStore;
       operationLabel?: string;
+      concurrencyLevels?: readonly number[];
+      concurrencyFailureThreshold?: number;
+      onConcurrencyChange?: (change: LlmConcurrencyChange) => void;
     } = {},
   ) {
     this.env = options.env ?? process.env;
@@ -185,6 +346,13 @@ export class HttpLlmClient implements LlmClient {
       (Number.isFinite(envTimeoutMs) && envTimeoutMs > 0 ? envTimeoutMs : 60_000);
     this.store = options.store;
     this.operationLabel = options.operationLabel ?? "llm";
+    this.concurrency = options.concurrencyLevels?.length
+      ? new LlmConcurrencyLimiter({
+          levels: options.concurrencyLevels,
+          failureThreshold: options.concurrencyFailureThreshold,
+          onChange: options.onConcurrencyChange,
+        })
+      : undefined;
   }
 
   private resolveProvider(
@@ -209,6 +377,15 @@ export class HttpLlmClient implements LlmClient {
       );
     }
     return { provider, apiKey };
+  }
+
+  get concurrencyState(): {
+    limit: number;
+    inFlight: number;
+    queued: number;
+    levelIndex: number;
+  } | null {
+    return this.concurrency?.state ?? null;
   }
 
   private resolveBinding(role: AgentRole | "judgeSecondary"): {
@@ -249,6 +426,15 @@ export class HttpLlmClient implements LlmClient {
     } catch {
       // Usage logging must never break primary writing flows
     }
+  }
+
+  private assertNotQuotaExhaustedContent(content: string): void {
+    if (!QUOTA_EXHAUSTED_RE.test(content)) return;
+    throw new RealTalkError(
+      "LLM_RATE_LIMITED",
+      `LLM quota exhausted (HTTP 200): ${content.slice(0, 300)}`,
+      { quotaExhausted: true, status: 200 },
+    );
   }
 
   private buildBearerHeaders(
@@ -326,11 +512,172 @@ export class HttpLlmClient implements LlmClient {
     );
   }
 
+  private async waitForRpmSlot(key: string, rpmLimit?: number): Promise<void> {
+    if (!rpmLimit || rpmLimit <= 0) return;
+    while (true) {
+      const now = Date.now();
+      const recent = (this.rpmTimestamps.get(key) ?? []).filter((ts) => now - ts < 60_000);
+      if (recent.length < rpmLimit) {
+        recent.push(now);
+        this.rpmTimestamps.set(key, recent);
+        return;
+      }
+      const waitMs = Math.max(100, 60_000 - (now - recent[0]!) + 50);
+      await sleep(Math.min(waitMs, 5_000));
+    }
+  }
+
+  private parseResponsesSse(sseText: string): {
+    text: string;
+    model?: string;
+    usage?: { input_tokens?: number; output_tokens?: number };
+  } {
+    let completedObj: {
+      model?: string;
+      output_text?: string;
+      output?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    } | null = null;
+    const deltas: string[] = [];
+
+    for (const rawLine of sseText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        const parsed = JSON.parse(data) as {
+          type?: string;
+          delta?: string;
+          response?: typeof completedObj;
+          output_text?: string;
+          output?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+          usage?: { input_tokens?: number; output_tokens?: number };
+        };
+        if (parsed.type === "response.output_text.delta" && typeof parsed.delta === "string") {
+          deltas.push(parsed.delta);
+        } else if (parsed.type === "response.completed" && parsed.response) {
+          completedObj = parsed.response;
+        } else if (parsed.output || parsed.output_text) {
+          completedObj = parsed;
+        }
+      } catch {
+        // ignore malformed partial SSE event
+      }
+    }
+
+    if (completedObj) {
+      if (typeof completedObj.output_text === "string" && completedObj.output_text.length > 0) {
+        return {
+          text: completedObj.output_text,
+          model: completedObj.model,
+          usage: completedObj.usage,
+        };
+      }
+      const msgParts: string[] = [];
+      for (const item of completedObj.output ?? []) {
+        if (item.type === "reasoning") continue;
+        for (const c of item.content ?? []) {
+          if (c.type === "reasoning_text") continue;
+          if (typeof c.text === "string") msgParts.push(c.text);
+        }
+      }
+      if (msgParts.length > 0) {
+        return { text: msgParts.join(""), model: completedObj.model, usage: completedObj.usage };
+      }
+    }
+    return { text: deltas.join(""), model: completedObj?.model, usage: completedObj?.usage };
+  }
+
+  private async fetchTextWithRetry(
+    fn: (signal: AbortSignal) => Promise<Response>,
+  ): Promise<string> {
+    let lastStatus = 0;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+      try {
+        const res = await fn(controller.signal);
+        if (res.ok) {
+          const body = await res.text();
+          const streamFailure = extractResponsesSseFailure(body);
+          if (!streamFailure) return body;
+          const detail = `${streamFailure.code ?? "unknown"}: ${streamFailure.message}`;
+          if (QUOTA_EXHAUSTED_RE.test(detail)) {
+            throw new RealTalkError(
+              "LLM_RATE_LIMITED",
+              `LLM quota exhausted (HTTP 200): ${detail.slice(0, 300)}`,
+              { quotaExhausted: true, status: 200 },
+            );
+          }
+          if (/rate|server|upstream|temporar|overload|502|503|504|timeout/i.test(detail)) {
+            lastStatus = 502;
+            if (attempt < 2) {
+              await sleep(this.retryBaseMs * 2 ** attempt);
+              continue;
+            }
+            throw new RealTalkError(
+              "LLM_RATE_LIMITED",
+              `Upstream LLM provider rate-limited after 3 retries (HTTP 502): ${detail.slice(0, 200)}`,
+            );
+          }
+          throw new Error(`LLM HTTP 400: ${detail.slice(0, 300)}`);
+        }
+        lastStatus = res.status;
+        const errBody = await res.text().catch(() => "");
+        if (QUOTA_EXHAUSTED_RE.test(errBody)) {
+          throw new RealTalkError(
+            "LLM_RATE_LIMITED",
+            `LLM quota exhausted (HTTP ${res.status}): ${errBody.slice(0, 300)}`,
+            { quotaExhausted: true, status: res.status },
+          );
+        }
+        if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
+          await sleep(this.retryBaseMs * 2 ** attempt);
+          continue;
+        }
+        throw new Error(`LLM HTTP ${res.status}: ${errBody.slice(0, 300)}`);
+      } catch (err) {
+        lastError = err;
+        if (
+          (err instanceof Error && err.message.startsWith("LLM HTTP ")) ||
+          (err instanceof RealTalkError && err.details?.quotaExhausted === true)
+        ) {
+          throw err;
+        }
+        if (attempt < 2) {
+          await sleep(this.retryBaseMs * 2 ** attempt);
+          continue;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (lastStatus === 0 && lastError) {
+      throw lastError;
+    }
+    throw new RealTalkError(
+      "LLM_RATE_LIMITED",
+      `Upstream LLM provider rate-limited after 3 retries (HTTP ${lastStatus})`,
+    );
+  }
   async generateText(params: LlmGenerateParams<string>): Promise<LlmResult<string>> {
-    return this.invokeRaw(params, false);
+    const run = (): Promise<LlmResult<string>> => this.invokeRaw(params, false);
+    return this.concurrency ? this.concurrency.run(() => run()) : run();
   }
 
   async generateObject<T>(params: LlmGenerateParams<T>): Promise<LlmResult<T>> {
+    const run = (context: { reportFailure: (reason: string) => void }): Promise<LlmResult<T>> =>
+      this.generateObjectUnbounded(params, context.reportFailure);
+    return this.concurrency ? this.concurrency.run(run) : run({ reportFailure: () => undefined });
+  }
+
+  private async generateObjectUnbounded<T>(
+    params: LlmGenerateParams<T>,
+    reportFailure: (reason: string) => void,
+  ): Promise<LlmResult<T>> {
     const baseSystem = `${params.system}\n\nIMPORTANT: Return ONLY a valid JSON object matching the requested schema. Do not include markdown prose outside the JSON.`;
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -350,6 +697,8 @@ export class HttpLlmClient implements LlmClient {
           usage: rawResult.usage,
         };
       } catch (err) {
+        if (isQuotaExhaustedError(err)) throw err;
+        reportFailure("invalid_json_or_schema");
         lastError = err;
       }
     }
@@ -435,64 +784,11 @@ export class HttpLlmClient implements LlmClient {
     return (json.embeddings ?? []).map((e) => e.values ?? []);
   }
 
-  private resolveFridayQuotaFallback(resolved: {
-    binding: ModelBinding;
-    provider: ProviderConfig;
-    apiKey: string;
-    family: ModelFamily;
-  }): {
-    binding: ModelBinding;
-    provider: ProviderConfig;
-    apiKey: string;
-    family: ModelFamily;
-  } | null {
-    if (resolved.binding.model !== "catpaw-cli/gemini-4-neon") return null;
-    const fridayProvider = this.config.providers.friday;
-    if (fridayProvider) {
-      const fridayKey = this.env[fridayProvider.apiKeyEnv];
-      if (fridayKey) {
-        return {
-          binding: { ...resolved.binding, provider: "friday", model: "friday/gemini-4-neon" },
-          provider: fridayProvider,
-          apiKey: fridayKey,
-          family: "google",
-        };
-      }
-    }
-    return {
-      binding: { ...resolved.binding, model: "friday/gemini-4-neon" },
-      provider: resolved.provider,
-      apiKey: resolved.apiKey,
-      family: "google",
-    };
-  }
-
   private async invokeRaw<T>(
     params: LlmGenerateParams<T>,
     expectJson: boolean,
   ): Promise<LlmResult<string>> {
-    const primary = this.resolveBinding(params.role);
-    if (this.writerQuotaExhausted) {
-      const fallback = this.resolveFridayQuotaFallback(primary);
-      if (fallback) {
-        return this.invokeWithBinding(fallback, params, expectJson);
-      }
-    }
-    try {
-      return await this.invokeWithBinding(primary, params, expectJson);
-    } catch (err) {
-      const isQuotaError =
-        (err instanceof RealTalkError && err.details?.quotaExhausted === true) ||
-        (err instanceof Error && QUOTA_EXHAUSTED_RE.test(err.message));
-      if (isQuotaError) {
-        const fallback = this.resolveFridayQuotaFallback(primary);
-        if (fallback) {
-          this.writerQuotaExhausted = true;
-          return this.invokeWithBinding(fallback, params, expectJson);
-        }
-      }
-      throw err;
-    }
+    return this.invokeWithBinding(this.resolveBinding(params.role), params, expectJson);
   }
 
   private async invokeWithBinding<T>(
@@ -507,6 +803,7 @@ export class HttpLlmClient implements LlmClient {
   ): Promise<LlmResult<string>> {
     const { binding, provider, apiKey, family } = resolved;
     const temperature = params.temperature ?? binding.temperature ?? 0.7;
+    await this.waitForRpmSlot(`${binding.provider}/${binding.model}`, binding.rpmLimit);
 
     if (provider.type === "openai" || provider.type === "openrouter") {
       const defaultUrl =
@@ -536,30 +833,43 @@ export class HttpLlmClient implements LlmClient {
 
       const extractResponsesText = (respJson: {
         output_text?: string;
-        output?: Array<{ content?: Array<{ text?: string }> }>;
+        output?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
       }): string => {
         if (typeof respJson.output_text === "string" && respJson.output_text.length > 0) {
           return respJson.output_text;
         }
         const parts: string[] = [];
         for (const item of respJson.output ?? []) {
+          if (item.type === "reasoning") continue;
           for (const c of item.content ?? []) {
+            if (c.type === "reasoning_text") continue;
             if (typeof c.text === "string") parts.push(c.text);
           }
         }
         return parts.join("");
       };
 
+      const useStream = Boolean(binding.stream ?? provider.stream);
+      const effectiveApiMode = binding.apiMode ?? provider.apiMode;
+
       const callResponsesApi = async (includeTemp = true): Promise<LlmResult<string>> => {
         const inputPrompt =
           expectJson && !/\bjson\b/i.test(params.prompt)
             ? `${params.prompt}\n\nRespond with a valid JSON object.`
             : params.prompt;
+        // Use developer + user message array in `input` because local Responses gateways
+        // (e.g. mccodex :7878) ignore top-level `instructions` and `role: "system"`, while
+        // honouring `role: "developer"` alongside OpenAI Responses API semantics.
         const respBody: Record<string, unknown> = {
           model: binding.model,
-          instructions: params.system,
-          input: inputPrompt,
+          input: [
+            { role: "developer", content: params.system },
+            { role: "user", content: inputPrompt },
+          ],
         };
+        if (useStream) {
+          respBody.stream = true;
+        }
         if (includeTemp) {
           respBody.temperature = temperature;
         }
@@ -572,9 +882,45 @@ export class HttpLlmClient implements LlmClient {
         if (expectJson) {
           respBody.text = { format: { type: "json_object" } };
         }
+        if (useStream) {
+          let sseRaw: string;
+          try {
+            sseRaw = await this.fetchTextWithRetry((signal) =>
+              this.doFetch(`${baseUrl}/responses`, {
+                method: "POST",
+                headers: { ...headers, accept: "text/event-stream" },
+                body: JSON.stringify(respBody),
+                signal,
+              }),
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (includeTemp && msg.includes("LLM HTTP 400") && msg.includes("temperature")) {
+              return callResponsesApi(false);
+            }
+            throw err;
+          }
+          const parsed = this.parseResponsesSse(sseRaw);
+          this.assertNotQuotaExhaustedContent(parsed.text);
+          const usage: TokenUsage = {
+            input:
+              parsed.usage?.input_tokens ??
+              Math.ceil((params.system.length + params.prompt.length) / 4),
+            output: parsed.usage?.output_tokens ?? Math.ceil(parsed.text.length / 4),
+          };
+          this.recordUsage(binding.provider, parsed.model ?? binding.model, usage);
+          return {
+            data: parsed.text,
+            text: parsed.text,
+            model: parsed.model ?? binding.model,
+            family,
+            usage,
+          };
+        }
         let respJson: {
+          model?: string;
           output_text?: string;
-          output?: Array<{ content?: Array<{ text?: string }> }>;
+          output?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
           usage?: { input_tokens?: number; output_tokens?: number };
         };
         try {
@@ -594,28 +940,30 @@ export class HttpLlmClient implements LlmClient {
           throw err;
         }
         const text = extractResponsesText(respJson);
+        this.assertNotQuotaExhaustedContent(text);
         const usage: TokenUsage = {
           input:
             respJson.usage?.input_tokens ??
             Math.ceil((params.system.length + params.prompt.length) / 4),
           output: respJson.usage?.output_tokens ?? Math.ceil(text.length / 4),
         };
-        this.recordUsage(binding.provider, binding.model, usage);
+        this.recordUsage(binding.provider, respJson.model ?? binding.model, usage);
         return {
           data: text,
           text,
-          model: binding.model,
+          model: respJson.model ?? binding.model,
           family,
           usage,
         };
       };
 
-      if (binding.apiMode === "responses") {
+      if (effectiveApiMode === "responses") {
         return callResponsesApi();
       }
 
       try {
         const json = await this.fetchJsonWithRetry<{
+          model?: string;
           choices?: Array<{ message?: { content?: string } }>;
           usage?: { prompt_tokens?: number; completion_tokens?: number };
         }>((signal) =>
@@ -627,17 +975,18 @@ export class HttpLlmClient implements LlmClient {
           }),
         );
         const text = json.choices?.[0]?.message?.content ?? "";
+        this.assertNotQuotaExhaustedContent(text);
         const usage: TokenUsage = {
           input:
             json.usage?.prompt_tokens ??
             Math.ceil((params.system.length + params.prompt.length) / 4),
           output: json.usage?.completion_tokens ?? Math.ceil(text.length / 4),
         };
-        this.recordUsage(binding.provider, binding.model, usage);
+        this.recordUsage(binding.provider, json.model ?? binding.model, usage);
         return {
           data: text,
           text,
-          model: binding.model,
+          model: json.model ?? binding.model,
           family,
           usage,
         };
@@ -684,6 +1033,7 @@ export class HttpLlmClient implements LlmClient {
       }),
     );
     const text = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+    this.assertNotQuotaExhaustedContent(text);
     const usage: TokenUsage = {
       input:
         json.usageMetadata?.promptTokenCount ??

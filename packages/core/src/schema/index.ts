@@ -15,6 +15,12 @@ export const StylePerspectiveSchema = z.enum(["first_person", "institutional", "
 export type ShortPostKind = "original" | "quote" | "reply";
 export const ShortPostKindSchema = z.enum(["original", "quote", "reply"]);
 
+export type StyleSynthesisMode = "single_author" | "general_human";
+export const StyleSynthesisModeSchema = z.enum(["single_author", "general_human"]);
+
+export type LineupEvalMode = "same_author" | "general_human";
+export const LineupEvalModeSchema = z.enum(["same_author", "general_human"]);
+
 export interface SurfaceAllowances {
   emoji_max: number;
   emoji_opener_allowed: boolean;
@@ -47,11 +53,13 @@ export interface ShortPostGroundingPack {
 
 export interface ShortPostPromptContext {
   kind: ShortPostKind;
+  synthesisMode?: StyleSynthesisMode;
   allowances?: SurfaceAllowances;
   groundingPack?: ShortPostGroundingPack;
   contextText?: string;
   sourceWords?: number;
   hardMaxWords?: number;
+  targetLengthRange?: { min: number; target: number; max: number };
 }
 
 export interface StyleCalibration {
@@ -92,12 +100,16 @@ export interface ProviderConfig {
   type: "openai" | "google-gemini" | "openrouter";
   apiKeyEnv: string;
   baseUrl?: string;
+  apiMode?: "chat" | "responses";
+  stream?: boolean;
 }
 
 export const ProviderConfigSchema = z.object({
   type: z.enum(["openai", "google-gemini", "openrouter"]),
   apiKeyEnv: z.string().min(1),
   baseUrl: z.string().url().optional(),
+  apiMode: z.enum(["chat", "responses"]).optional(),
+  stream: z.boolean().optional(),
 });
 
 export interface ModelBinding {
@@ -105,6 +117,8 @@ export interface ModelBinding {
   model: string;
   family?: ModelFamily;
   apiMode?: "chat" | "responses";
+  stream?: boolean;
+  rpmLimit?: number;
   temperature?: number;
   maxTokens?: number;
   reasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
@@ -115,6 +129,8 @@ export const ModelBindingSchema = z.object({
   model: z.string().min(1),
   family: ModelFamilySchema.optional(),
   apiMode: z.enum(["chat", "responses"]).optional(),
+  stream: z.boolean().optional(),
+  rpmLimit: z.number().int().min(1).optional(),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(1).optional(),
   reasoningEffort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]).optional(),
@@ -458,6 +474,7 @@ export interface StyleProfile {
   styleGuideMarkdown: string;
   register?: StyleRegister;
   perspective?: StylePerspective;
+  synthesisMode?: StyleSynthesisMode;
   calibration?: StyleCalibration;
   structuralFingerprint?: StructuralFingerprint;
   channelOverrides?: Partial<Record<Channel, ChannelStyleOverride>>;
@@ -621,6 +638,7 @@ export interface RetrievalService {
     limit?: number;
     maxTokenBudget?: number;
     targetLength?: number;
+    cohesiveStyle?: boolean;
   }): Promise<RetrievedExemplar[]>;
 }
 
@@ -1042,10 +1060,12 @@ export interface ShortPostFixtureItem {
   author: string;
   lang: Lang;
   split: "train" | "eval" | "creator_holdout";
+  kind?: ShortPostKind;
   spark: string;
   humanText: string;
   aiDistractors?: string[];
   sourcePost?: string;
+  contextAuthor?: string;
 }
 
 export interface ShortPostFixture {
@@ -1125,4 +1145,144 @@ export interface ReplyDraftResponse {
   criticRounds: number;
   remainingIssues: string[];
   report: QualityReport;
+}
+
+export interface LineupCandidate {
+  id?: string;
+  author?: string;
+  text: string;
+  contextText?: string;
+  contextAuthor?: string;
+  isAi: boolean;
+}
+
+export interface MultiJudgeLineupGroup {
+  groupId: string;
+  baseId: string;
+  kind: ShortPostKind;
+  evalMode: LineupEvalMode;
+  isSanityControl?: boolean;
+  aiCandidate: LineupCandidate;
+  humanDistractors: LineupCandidate[];
+  sourceText?: string;
+}
+
+export interface MultiJudgeBinding {
+  id: string;
+  provider: string;
+  model: string;
+  family: ModelFamily;
+  baseUrl: string;
+  apiKeyEnv: string;
+  apiMode: "chat" | "responses";
+  stream?: boolean;
+  rpmLimit?: number;
+  requestTimeoutMs?: number;
+  reasoningEffort?: "low" | "medium" | "high";
+  maxTokens?: number;
+  backup?: Omit<MultiJudgeBinding, "id" | "backup">;
+  parallelRoutes?: Array<Omit<MultiJudgeBinding, "id" | "backup" | "parallelRoutes">>;
+}
+
+export interface MultiJudgeTrialRecord {
+  judgeId: string;
+  servedModel: string;
+  servedProvider: string;
+  groupId: string;
+  baseId: string;
+  kind: ShortPostKind;
+  evalMode: LineupEvalMode;
+  isSanityControl: boolean;
+  shuffleIndex: number;
+  seed: number;
+  aiSlot: number;
+  pickedIndex: number;
+  caught: boolean;
+  reason: string;
+  tells: LineupTell[];
+  indistinguishableIf: string;
+  inputTokens: number;
+  outputTokens: number;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface WilsonInterval {
+  lower: number;
+  upper: number;
+}
+
+export interface MultiJudgeKindMetrics {
+  trials: number;
+  caught: number;
+  catchRate: number;
+  foolScore: number;
+  normalizedFoolScore: number;
+  catchRateCI95: WilsonInterval;
+  foolScoreCI95: WilsonInterval;
+  mcnemarPValue?: number;
+  baselineFoolScore?: number;
+}
+
+export interface MultiJudgeJudgeReport {
+  judgeId: string;
+  family: ModelFamily;
+  observedFamilies: ModelFamily[];
+  servedModels: Record<string, number>;
+  expectedTrials: number;
+  completedTrials: number;
+  completionRate: number;
+  complete: boolean;
+  overall: MultiJudgeKindMetrics;
+  byKind: Partial<Record<ShortPostKind, MultiJudgeKindMetrics>>;
+  sanityControl?: MultiJudgeKindMetrics;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  avgLatencyMs: number;
+  errorCount: number;
+}
+
+export interface MultiJudgeSafetyMetrics {
+  itemCount: number;
+  meanSourceOverlapC4: number;
+  highOverlapCount: number;
+  atMentionCount: number;
+  antiSlopViolationRate: number;
+  finalCheckViolationRate: number;
+}
+
+export interface MultiJudgeEnsembleReport {
+  evalMode: LineupEvalMode;
+  judgeCount: number;
+  validJudgeCount: number;
+  validFamilyCount: number;
+  expectedTrials: number;
+  completedTrials: number;
+  complete: boolean;
+  macroAvgFoolScore: number;
+  worstJudgeId: string;
+  worstJudgeFoolScore: number;
+  majorityCatchRate: number;
+  majorityFoolScore: number;
+  judgesPassingPerKind065: Record<ShortPostKind, number>;
+  sanityControlMacroCatchRate?: number;
+  judges: MultiJudgeJudgeReport[];
+  safety?: MultiJudgeSafetyMetrics;
+}
+
+export interface MultiJudgeAcceptanceReport {
+  passed: boolean;
+  failures: string[];
+  devToBlindFoolScoreGap: number;
+  checks: {
+    completeFourFamilyRuns: boolean;
+    perKindFoolScore: boolean;
+    worstJudgeFoolScore: boolean;
+    generalizationGap: boolean;
+    baselineSignificance: boolean;
+    sourceOverlap: boolean;
+    zeroMentions: boolean;
+    sanityControl: boolean;
+    sameAuthorRegression: boolean;
+  };
 }

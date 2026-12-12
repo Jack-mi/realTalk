@@ -14,6 +14,9 @@ import {
   LangSchema,
   type LlmClient,
   loadConfig,
+  type MultiJudgeBinding,
+  type MultiJudgeLineupGroup,
+  type MultiJudgeTrialRecord,
   PersonalizeRequestSchema,
   type RealTalkConfig,
   RealTalkError,
@@ -21,15 +24,19 @@ import {
   type SampleSource,
   SessionRespondRequestSchema,
   type ShortPostFixture,
+  StyleSynthesisModeSchema,
 } from "@realtalk/core";
 import {
+  computePooledPairedDecision,
   evaluateDraftQuality,
+  formatPooledPairedDecision,
   getEvalHistory,
   HttpLlmClient,
   improveStyleFromObservations,
   indexStyleEmbeddings,
   ingestSamples,
   MockLlmClient,
+  MultiJudgeRunner,
   mineAntiSlopRules,
   RealTalkEngine,
   RealTalkStore,
@@ -417,16 +424,21 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
     .command("build <styleId>")
     .description("Synthesize or refresh the active StyleProfile from training corpus")
     .option("--register <mode>", "Register calibration mode (auto, editorial, formal_doc)", "auto")
-    .action(async (styleId: string, opts: { register?: string }) => {
+    .option("--mode <mode>", "Synthesis mode (single_author, general_human)", "single_author")
+    .action(async (styleId: string, opts: { register?: string; mode?: string }) => {
       await withEngine("style:build", async ({ engine, json }) => {
         const registerMode = z
           .enum(["auto", "editorial", "formal_doc"])
           .parse(opts.register ?? "auto");
-        const profile = await engine.synthesizeProfile(styleId, { register: registerMode });
+        const synthesisMode = StyleSynthesisModeSchema.parse(opts.mode ?? "single_author");
+        const profile = await engine.synthesizeProfile(styleId, {
+          register: registerMode,
+          mode: synthesisMode,
+        });
         outputResult(
           json,
           profile,
-          `Built profile v${profile.version} for "${profile.id}" (register=${profile.register ?? "editorial"}, perspective=${profile.perspective ?? "first_person"}, confidence=${profile.provenance.confidence}, docs=${profile.provenance.corpusDocs})`,
+          `Built profile v${profile.version} for "${profile.id}" (mode=${profile.synthesisMode ?? "single_author"}, register=${profile.register ?? "editorial"}, perspective=${profile.perspective ?? "first_person"}, confidence=${profile.provenance.confidence}, docs=${profile.provenance.corpusDocs})`,
         );
       });
     });
@@ -1262,6 +1274,134 @@ export function createCliProgram(deps: CliRuntimeDeps = {}): Command {
             deps.onExitCode?.(1);
           }
         });
+      },
+    );
+
+  evalCmd
+    .command("multi-judge")
+    .description("Run 3+ cross-family context-visible blind lineup evaluation (v7)")
+    .requiredOption("--groups <path>", "Path to MultiJudgeLineupGroup[] JSON file")
+    .requiredOption("--judges <path>", "Path to MultiJudgeBinding[] JSON file")
+    .option(
+      "--shuffles <n>",
+      "Deterministic shuffles per lineup group",
+      (v) => Number.parseInt(v, 10),
+      3,
+    )
+    .option("--seed <n>", "Deterministic PRNG seed", (v) => Number.parseInt(v, 10), 42)
+    .option("--log <path>", "JSONL file for trial logging and resume")
+    .option("--baseline-log <path>", "Optional baseline trials JSONL for paired McNemar testing")
+    .action(
+      async (opts: {
+        groups: string;
+        judges: string;
+        shuffles: number;
+        seed: number;
+        log?: string;
+        baselineLog?: string;
+      }) => {
+        const globalOpts = program.opts<{ json?: boolean }>();
+        const jsonMode = Boolean(globalOpts.json);
+        const baseDir = deps.cwd ?? process.cwd();
+        const groups = JSON.parse(
+          readFileSync(resolve(baseDir, opts.groups), "utf8"),
+        ) as MultiJudgeLineupGroup[];
+        const judges = JSON.parse(
+          readFileSync(resolve(baseDir, opts.judges), "utf8"),
+        ) as MultiJudgeBinding[];
+        let baselineTrials: MultiJudgeTrialRecord[] | undefined;
+        if (opts.baselineLog && existsSync(resolve(baseDir, opts.baselineLog))) {
+          baselineTrials = readFileSync(resolve(baseDir, opts.baselineLog), "utf8")
+            .split("\n")
+            .filter((l) => l.trim().length > 0)
+            .map((l) => JSON.parse(l) as MultiJudgeTrialRecord);
+        }
+        const runner = new MultiJudgeRunner({
+          judges,
+          groups,
+          shuffles: opts.shuffles,
+          seed: opts.seed,
+          logPath: opts.log ? resolve(baseDir, opts.log) : undefined,
+          env: deps.env,
+          onProgress: (msg) => {
+            if (!jsonMode) writeErr(`[realtalk] ${msg}\n`);
+          },
+        });
+        const { report } = await runner.run({ baselineTrials });
+        outputResult(
+          jsonMode,
+          report,
+          [
+            `Multi-Judge Blind Lineup (${report.evalMode}, judges=${report.judgeCount}):`,
+            `  Status              : ${report.complete ? "COMPLETE" : "INCOMPLETE"} (${report.completedTrials}/${report.expectedTrials}, families=${report.validFamilyCount})`,
+            `  Macro Avg foolScore : ${report.macroAvgFoolScore.toFixed(4)}`,
+            `  Worst Judge         : ${report.worstJudgeId} (${report.worstJudgeFoolScore.toFixed(4)})`,
+            `  Majority foolScore  : ${report.majorityFoolScore.toFixed(4)}`,
+            report.sanityControlMacroCatchRate !== undefined
+              ? `  Sanity Catch Rate   : ${(report.sanityControlMacroCatchRate * 100).toFixed(1)}%`
+              : undefined,
+            ...report.judges.map(
+              (j) =>
+                `  - ${j.judgeId} (${j.family}): fool=${j.overall.foolScore.toFixed(4)} [CI ${j.overall.foolScoreCI95.lower.toFixed(3)}..${j.overall.foolScoreCI95.upper.toFixed(3)}] orig=${j.byKind.original?.foolScore?.toFixed(3) ?? "n/a"} quote=${j.byKind.quote?.foolScore?.toFixed(3) ?? "n/a"} reply=${j.byKind.reply?.foolScore?.toFixed(3) ?? "n/a"}${j.overall.mcnemarPValue !== undefined ? ` p=${j.overall.mcnemarPValue}` : ""}`,
+            ),
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        );
+        if (!report.complete) {
+          deps.onExitCode?.(1);
+        }
+      },
+    );
+
+  evalCmd
+    .command("paired-decision")
+    .description(
+      "Pooled paired decision between two multi-judge trial logs on the same lineups (v7 iteration rule)",
+    )
+    .requiredOption("--treatment <path>", "Treatment arm trials JSONL")
+    .requiredOption("--reference <path>", "Reference arm trials JSONL")
+    .option("--alpha <n>", "Significance level", (v) => Number.parseFloat(v), 0.05)
+    .option(
+      "--bootstraps <n>",
+      "Base-level cluster bootstrap resamples",
+      (v) => Number.parseInt(v, 10),
+      2000,
+    )
+    .option("--seed <n>", "Deterministic bootstrap seed", (v) => Number.parseInt(v, 10), 20261212)
+    .option("--out <path>", "Optional JSON output path")
+    .action(
+      async (opts: {
+        treatment: string;
+        reference: string;
+        alpha: number;
+        bootstraps: number;
+        seed: number;
+        out?: string;
+      }) => {
+        const globalOpts = program.opts<{ json?: boolean }>();
+        const jsonMode = Boolean(globalOpts.json);
+        const baseDir = deps.cwd ?? process.cwd();
+        const readTrials = (relativePath: string): MultiJudgeTrialRecord[] =>
+          readFileSync(resolve(baseDir, relativePath), "utf8")
+            .split("\n")
+            .filter((line) => line.trim().length > 0)
+            .map((line) => JSON.parse(line) as MultiJudgeTrialRecord);
+        const decision = computePooledPairedDecision({
+          treatmentTrials: readTrials(opts.treatment),
+          referenceTrials: readTrials(opts.reference),
+          alpha: opts.alpha,
+          bootstraps: opts.bootstraps,
+          seed: opts.seed,
+        });
+        if (opts.out) {
+          writeFileSync(
+            resolve(baseDir, opts.out),
+            `${JSON.stringify(decision, null, 2)}\n`,
+            "utf8",
+          );
+        }
+        outputResult(jsonMode, decision, formatPooledPairedDecision(decision));
       },
     );
 

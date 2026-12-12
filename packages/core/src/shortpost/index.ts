@@ -1,5 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
-import type { ShortPostGroundingPack, ShortPostKind, SurfaceAllowances } from "../schema/index.js";
+import type {
+  ShortPostGroundingPack,
+  ShortPostKind,
+  StyleSynthesisMode,
+  SurfaceAllowances,
+} from "../schema/index.js";
 
 export interface ShortPostThresholds {
   len_ratio_max: number;
@@ -62,6 +67,57 @@ export const SHORT_POST_EXTRA_RULES: Record<ShortPostKind, readonly string[]> = 
   ],
 };
 
+export const SHORT_POST_GENERAL_HUMAN_EXTRA_RULES: Record<ShortPostKind, readonly string[]> = {
+  original: [
+    "authority",
+    "v6_1_period",
+    "v6_1_multi_para",
+    "v6_1_oxford3",
+    "v7_general_buzzword",
+    "v6_1_vague_consensus",
+    "v7_gerund",
+    "v6_parallel",
+    "v7_marketing",
+    "v6_grounding",
+    "v7_slogan_closer",
+    "v6_1_entity_repeat",
+  ],
+  quote: [
+    "authority",
+    "forecast",
+    "v6_1_period",
+    "v6_1_multi_para",
+    "v6_1_oxford3",
+    "v7_general_buzzword",
+    "v6_1_vague_consensus",
+    "v7_gerund",
+    "v6_parallel",
+    "v7_marketing",
+    "v6_grounding",
+    "v7_slogan_closer",
+    "v7_quote_praise_opener",
+    "benefit",
+    "explains",
+    "self_restate",
+    "v6_1_entity_repeat",
+  ],
+  reply: [
+    "authority",
+    "v6_1_period",
+    "v6_1_multi_para",
+    "v6_1_oxford3",
+    "v7_general_buzzword",
+    "v6_1_vague_consensus",
+    "v7_gerund",
+    "v6_parallel",
+    "v7_marketing",
+    "v6_grounding",
+    "v7_slogan_closer",
+    "v7_reply_support_script",
+    "v6_1_entity_repeat",
+  ],
+};
+
 export interface ShortPostViolation {
   rule: string;
   quote: string;
@@ -71,6 +127,7 @@ export interface ShortPostViolation {
 
 export interface ShortPostCheckContext {
   kind: ShortPostKind;
+  synthesisMode?: StyleSynthesisMode;
   briefJson: string;
   source: string;
   context?: string;
@@ -86,10 +143,39 @@ export const SHORT_POST_EMOJI_OPENER_RE =
   /^\s*[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B50}\u{2B55}]/u;
 export const SHORT_POST_AT_MENTION_RE = /(?<![\w.])@\w{1,15}/g;
 
-const CTA_RE =
-  /\b(try it( out)?( today| now)?|check (it|this) out|give it a (try|spin|go)|learn more|get started|sign up|don'?t miss|grab it|link (below|in bio)|let us know what you think|tell us what you think|what do you think\?|join (me|us)|register (now|here)|read more)/i;
+// Promotional calls to action are an AI/marketing tell on their own. Conversational asks ("try
+// it", "what do you think?") are ordinary human phrasing, so they only count when stacked or
+// combined with another promotional signal. Calibrated on the Train+Dev human corpus, where the
+// single-match versions produced a 3.81% universal false-positive rate.
+const PROMO_CTA_RE =
+  /\b(learn more|get started|sign up|don'?t miss|grab it|link (below|in bio)|register (now|here)|read more|give it a (try|spin|go))\b/i;
+const SOFT_CTA_RE =
+  /\b(try it( out)?( today| now)?|check (it|this) out|let us know what you think|tell us what you think|what do you think\?|join (me|us))\b/gi;
 const HYPE_RE =
-  /\b(incredible|exciting|excited|thrilled|game[- ]?changer|huge|amazing|awesome|blazing|seamless(ly)?|supercharge\w*|unlock\w*|powerful|revolutioni[sz]\w*)\b/i;
+  /\b(incredible|exciting|excited|thrilled|game[- ]?changer|huge|amazing|awesome|blazing|seamless(ly)?|supercharge\w*|unlock\w*|powerful|revolutioni[sz]\w*)\b/gi;
+// Allowance-driven, length, output-only hard-redline, and source-relationship rules are not style
+// signals, so they cannot corroborate a weak style signal.
+const NON_CORROBORATING_RULES = new Set([
+  "emoji",
+  "emoji_opener",
+  "exclamation",
+  "hashtag",
+  "period_end",
+  "multi_paragraph",
+  "v6_1_trailing_period",
+  "v6_1_unwarranted_multi_para",
+  "length",
+  "at_mention",
+  "source_overlap",
+  "v6_ungrounded_specific",
+  "too_many_facts",
+  "v6_1_missing_concrete_anchor",
+  "v6_1_entity_repeat",
+]);
+// A lone hype adjective or a lone conversational call to action appears in real human posts and
+// showed no measured sensitivity on undistilled drafts, so it is only reported when a second
+// universal signal corroborates it. Calibrated with scripts/12_human_fp_audit.mjs.
+const WEAK_SINGLE_SIGNAL_RULES = new Set(["hype", "cta"]);
 const AUTH_RE =
   /\b(from what i['\u2019]ve (seen|found|learned)|in my experience|i['\u2019]ve (seen|found|used|tested|been using)|having (used|tried|tested)|after (using|testing|trying)|we['\u2019]ve (seen|found)|from my (experience|testing))\b/i;
 const FORECAST_RE =
@@ -100,20 +186,34 @@ const GENERIC_YOU_RE =
   /\b(when you['\u2019]?re|when you|if you['\u2019]?re|if you|you['\u2019]ll|you can|you don['\u2019]t|you need|you want|you get|your (team|code|workflow|work|day))\b/i;
 const EXPLAINS_RE =
   /^\s*(that means|this means|which means|in other words|that['\u2019]s why|this is why|so (you|it|that)|which is why|when you|if you)\b/i;
+const V7_EXPLAINS_RE =
+  /^\s*(that means|this means|which means|in other words|that['\u2019]s why|this is why|which is why)\b/i;
 
 const V6_SECOND_RE = /^(You can|You get|If you('re| run| use| want)|Whether you're)\b/i;
 const V6_GERUND_RE = /^[A-Z][a-z]+ing\s+[^.!?]{5,60}\s+(is|are|makes|feels)\b/;
+const V7_PRESS_GERUND_RE =
+  /^\s*(Introducing|Announcing|Launching|Unveiling|Empowering|Transforming|Reimagining|Streamlining|Revolutionizing|Unlocking)\b/;
 const V6_PARALLEL_RE = /\b(whether you['\u2019]re \w+ or \w+|not \w+, but \w+)\b/i;
 const V6_MARKETING_RE =
   /\b(is (now )?live|(is|are) now (live|available|generally available|rolling out)|now available|just (landed|dropped|shipped|launched)|out now|available today|rolling out (today|now|to everyone)|(we|i)['\u2019]?(re| am| are) (so )?(excited|thrilled|proud) to|introducing|meet the new|say hello to|such a fun (build|project)|game[- ]?chang(er|ing)|massive(ly)?|insane(ly)?|mind[- ]?blowing|next[- ]?level|level[- ]?up|10x(ing)?|supercharg\w*|unlock\w*|seamless(ly)?|effortless(ly)?|blazing(ly)?[- ]fast|lightning[- ]fast|best[- ]in[- ]class|cutting[- ]edge|state[- ]of[- ]the[- ]art|revolutioni[sz]\w*|transform(s|ing)? (the way|how)|the future of|don['\u2019]?t sleep on|stay tuned|big news|huge (unlock|win|news)|must[- ]have|you won['\u2019]?t believe|here['\u2019]s (why|how|the thing)|let that sink in|a whole new (level|way)|changes everything|is a beast|absolute(ly)? (banger|unit|game))\b/i;
+const V7_MARKETING_RE =
+  /\b((is|are) now generally available|rolling out (today|now) to everyone|(we|i)['\u2019]?(re| am| are) (so )?(excited|thrilled|proud) to (announce|share|introduce)|meet the new|say hello to|game[- ]?chang(er|ing)|mind[- ]?blowing|next[- ]?level|supercharg\w*|unlock\w*|seamless(ly)?|effortless(ly)?|blazing(ly)?[- ]fast|lightning[- ]fast|best[- ]in[- ]class|cutting[- ]edge|state[- ]of[- ]the[- ]art|revolutioni[sz]\w*|transform(s|ing)? (the way|how)|don['\u2019]?t sleep on|stay tuned|huge (unlock|win)|must[- ]have|you won['\u2019]?t believe|here['\u2019]s (why|how|the thing)|let that sink in|a whole new (level|way)|changes everything)\b/i;
 const V6_DECOR_RE =
   /[\u26A1\u{1F680}\u2728\u{1F525}\u{1F389}\u{1F4AF}\u{1F64C}\u{1F447}\u{1F449}\u{1F31F}\u2705]/gu;
 const V61_OXFORD3_RE =
   /\b[a-z0-9'-]+(?:\s+[a-z0-9'-]+){0,3},\s+[a-z0-9'-]+(?:\s+[a-z0-9'-]+){0,3},\s+and\s+[a-z0-9'-]+/i;
 const V61_BUZZWORD_RE =
   /\b(workflows?|infra(structure)?|artifacts?|guardrails|leverage|unlock(s|ed|ing)?|ecosystem|at scale|test harness(es)?|agentic|throughput|abstraction|paradigm|synerg(y|ies)|end-to-end|capabilities|streamline|empower)\b/i;
+const V7_GENERAL_BUZZWORD_RE =
+  /\b(synerg(y|ies)|paradigm(s)?|leverage(s|d|ing)?|unlock(s|ed|ing)?|streamline(s|d|ing)?|empower(s|ed|ing)?|guardrails|ecosystem|at scale|game[- ]?chang(er|ing)|delve(s|d|ing)?|tapestry|testament|underscore(s|d|ing)?|paramount|pivotal|transformative|holistic|seamless(ly)?|effortless(ly)?)\b/i;
 const V61_CONSENSUS_RE =
   /\b(teams|everyone|most people|developers|engineers|folks|people are)\s+(often|usually|always|tend to|try|think|realize|need|want|know|keep)\b/i;
+const V7_SLOGAN_CLOSER_RE =
+  /\b(at the end of the day|that['\u2019]s the real (win|unlock|shift|lesson|takeaway)|this is (the future|only the beginning|what matters most)|the future belongs to|let that sink in|more (products|tools|teams) should work like this|it['\u2019]s a reminder that)\b/i;
+const V7_QUOTE_PRAISE_OPENER_RE =
+  /^\s*(great (point|take|post|thread|breakdown|insight)|spot on|couldn['\u2019]t agree more|this is so true|love this( take| point)?|100% this|well said|absolutely agree|brilliant (point|take|breakdown)|such an important (point|take)|this right here)[!.,:\s]/i;
+const V7_REPLY_SUPPORT_SCRIPT_RE =
+  /\b(thanks for sharing|thank you for sharing|great question[!.]|i totally understand|happy to help|feel free to reach out|let me know if you need|appreciate you bringing|thank you for bringing this up|you might want to consider|hope this helps)\b/i;
 
 const STOP_WORDS = new Set(
   "the a an and or but of to in on at for with by from as is are was were be been it its this that these those i you we they he she my your our their not no so if then than too very just can will would should could do does did have has had get gets got more most some any all out up down over into about like really still also even only one two".split(
@@ -293,7 +393,9 @@ export function computeSurfaceAllowances(
   exemplars: ReadonlyArray<{ text: string }>,
   kind: ShortPostKind,
   sourceText = "",
+  options?: { synthesisMode?: StyleSynthesisMode },
 ): SurfaceAllowances {
+  const isGeneralHuman = options?.synthesisMode === "general_human";
   const countMatching = (predicate: (text: string) => boolean): number =>
     exemplars.filter((ex) => predicate(ex.text)).length;
 
@@ -309,7 +411,7 @@ export function computeSurfaceAllowances(
   };
 
   const base: SurfaceAllowances = {
-    emoji_max: counts.emoji >= 2 ? 2 : 0,
+    emoji_max: counts.emoji >= 2 ? (isGeneralHuman ? 1 : 2) : 0,
     emoji_opener_allowed: counts.emoji_opener >= 2,
     exclamation_max: counts.exclamation >= 2 ? 1 : 0,
     hashtags_max: counts.hashtag >= 2 ? 1 : 0,
@@ -320,6 +422,12 @@ export function computeSurfaceAllowances(
     rule: ">=2 of 4 exemplars show it => allowed (emoji max 2, exclamation max 1, hashtag max 1); else not allowed",
     at_mentions_allowed: false,
   };
+
+  if (isGeneralHuman) {
+    base.rule =
+      "general_human: derived strictly from the 4 style-cohesive human exemplars (>=2 of 4); never mirror source layout";
+    return base;
+  }
 
   if (kind === "original") {
     delete base.period_end_allowed;
@@ -422,15 +530,21 @@ function buildGroundingVocab(
     ctx.pack?.context_text ?? ctx.context ?? "",
     ...(ctx.pack?.author_posts ?? []).map((post) => post.text),
   ].join(" \n ");
-  const tokens =
-    blob
-      .toLowerCase()
-      .replace(/[\u2019']/g, "")
-      .replace(/,/g, "")
-      .match(/[a-z0-9][a-z0-9.+-]*/g) || [];
-  return new Set(
-    tokens.flatMap((token) => [token, token.replace(/[.\-+]+$/, ""), token.replace(/s$/, "")]),
-  );
+  const normalizedBlob = blob
+    .replace(/\\[nrt]/g, " ")
+    .toLowerCase()
+    .replace(/[\u2019']/g, "")
+    .replace(/,/g, "");
+  const tokens = normalizedBlob.match(/[a-z0-9][a-z0-9.+-]*/g) || [];
+  const subTokens = normalizedBlob.match(/[a-z0-9]+(?:\.[0-9]+)?/g) || [];
+  const numTokens = normalizedBlob.match(/\d+(?:\.\d+)?/g) || [];
+  const out = new Set<string>();
+  for (const token of [...tokens, ...subTokens, ...numTokens]) {
+    out.add(token);
+    out.add(token.replace(/[.\-+]+$/, ""));
+    out.add(token.replace(/s$/, ""));
+  }
+  return out;
 }
 
 export function findUngroundedSpecifics(
@@ -490,11 +604,14 @@ export function checkShortPost(
   ctx: ShortPostCheckContext,
 ): ShortPostViolation[] {
   const kind = ctx.kind;
+  const isGeneralHuman = ctx.synthesisMode === "general_human";
   const thresholds: ShortPostThresholds = {
     ...SHORT_POST_DEFAULT_THRESHOLDS,
     ...ctx.thresholds,
   };
-  const extra = ctx.extra ?? SHORT_POST_EXTRA_RULES[kind];
+  const extra =
+    ctx.extra ??
+    (isGeneralHuman ? SHORT_POST_GENERAL_HUMAN_EXTRA_RULES[kind] : SHORT_POST_EXTRA_RULES[kind]);
   const violations: ShortPostViolation[] = [];
   const briefLower = ctx.briefJson.toLowerCase();
 
@@ -530,20 +647,38 @@ export function checkShortPost(
     });
   }
 
-  const ctaMatch = text.match(CTA_RE);
-  if (ctaMatch && !briefLower.includes(ctaMatch[0].toLowerCase())) {
+  const promoCtaMatch = text.match(PROMO_CTA_RE);
+  const softCtaMatches = text.match(SOFT_CTA_RE) ?? [];
+  const hypeMatches = text.match(HYPE_RE) ?? [];
+  const marketingHit = V6_MARKETING_RE.test(text) || V7_MARKETING_RE.test(text);
+  // Distinct promotional signal types. A lone hype adjective appears in 4.45% of real human
+  // posts, so one type is not enough; two types (or stacked hype) are.
+  const promoSignalTypes =
+    (promoCtaMatch ? 1 : 0) +
+    (softCtaMatches.length > 0 ? 1 : 0) +
+    (hypeMatches.length > 0 ? 1 : 0) +
+    (marketingHit ? 1 : 0) +
+    (SHORT_POST_EMOJI_OPENER_RE.test(text) ? 1 : 0) +
+    (hashtags.length > 0 ? 1 : 0) +
+    (exclamations >= 2 ? 1 : 0) +
+    (emojis.length >= 3 ? 1 : 0);
+  const stackedHype = hypeMatches.length >= 2;
+  const ctaHit = promoSignalTypes >= 2 ? (promoCtaMatch?.[0] ?? softCtaMatches[0]) : undefined;
+  if (ctaHit && !briefLower.includes(ctaHit.toLowerCase())) {
     violations.push({
       rule: "cta",
-      quote: ctaMatch[0],
+      quote: ctaHit,
       issue: "Call to action. Delete it.",
     });
   }
-  const hypeMatch = text.match(HYPE_RE);
-  if (hypeMatch && !briefLower.includes(hypeMatch[0].toLowerCase())) {
+  const hypeHit =
+    stackedHype || (hypeMatches.length > 0 && promoSignalTypes >= 2) ? hypeMatches[0] : undefined;
+  if (hypeHit && !briefLower.includes(hypeHit.toLowerCase())) {
     violations.push({
       rule: "hype",
-      quote: hypeMatch[0],
+      quote: hypeHit,
       issue: "Hype adjective. Use plain wording.",
+      ...(stackedHype ? { flags: ["stacked"] } : {}),
     });
   }
   const atMatches = text.match(SHORT_POST_AT_MENTION_RE) || [];
@@ -571,7 +706,7 @@ export function checkShortPost(
       sourceWords + thresholds.len_abs_slack,
     );
   const textWords = countShortPostWords(text);
-  if (kind !== "original") {
+  if (kind !== "original" || (isGeneralHuman && ctx.maxWordsOverride !== undefined)) {
     if (textWords > hardCap) {
       violations.push({
         rule: "length",
@@ -579,6 +714,8 @@ export function checkShortPost(
         issue: `Too long: ${textWords} words; hard cap ${hardCap}. Cut to the single main point.`,
       });
     }
+  }
+  if (kind !== "original") {
     if (kind === "quote" && ctx.context) {
       const ctxOverlap = computeTokenOverlap(text, ctx.context);
       if (ctxOverlap.tokens >= 3 && ctxOverlap.c3 >= thresholds.restate_c3_max) {
@@ -589,14 +726,24 @@ export function checkShortPost(
         });
       }
     }
-    if (isMultiParagraph(text) && !allowances.multi_paragraph_allowed) {
+    if (kind === "reply" && isGeneralHuman && ctx.context) {
+      const ctxOverlap = computeTokenOverlap(text, ctx.context);
+      if (ctxOverlap.tokens >= 4 && ctxOverlap.c3 >= thresholds.restate_c3_max) {
+        violations.push({
+          rule: "restates_parent_post",
+          quote: ctxOverlap.run_text,
+          issue: `Restates the parent post (${Math.round(ctxOverlap.c3 * 100)}% 3-grams). Respond directly instead of repeating it.`,
+        });
+      }
+    }
+    if (!isGeneralHuman && isMultiParagraph(text) && !allowances.multi_paragraph_allowed) {
       violations.push({
         rule: "multi_paragraph",
         quote: "",
         issue: "Use one paragraph with no blank lines.",
       });
     }
-    if (endsWithPeriod(text) && !allowances.period_end_allowed) {
+    if (!isGeneralHuman && endsWithPeriod(text) && !allowances.period_end_allowed) {
       violations.push({
         rule: "period_end",
         quote: text.trim().slice(-12),
@@ -605,7 +752,7 @@ export function checkShortPost(
     }
   }
 
-  const combinedSourceLower = `${ctx.source} ${ctx.briefJson}`.toLowerCase();
+  const combinedSourceLower = `${ctx.source} ${ctx.briefJson} ${ctx.context ?? ""}`.toLowerCase();
   const trimmed = text.trim();
   const srcRaw = ctx.source.trim();
 
@@ -665,8 +812,10 @@ export function checkShortPost(
     }
   }
   if (extra.includes("explains") && sents.length >= 2) {
+    const expRe = isGeneralHuman ? V7_EXPLAINS_RE : EXPLAINS_RE;
+    const refText = isGeneralHuman ? combinedSourceLower : ctx.source;
     for (let idx = 1; idx < sents.length; idx++) {
-      if (EXPLAINS_RE.test(sents[idx]!) && !EXPLAINS_RE.test(ctx.source)) {
+      if (expRe.test(sents[idx]!) && !expRe.test(refText)) {
         violations.push({
           rule: "explaining_second_sentence",
           quote: sents[idx]!.slice(0, 60),
@@ -678,11 +827,13 @@ export function checkShortPost(
   }
   if (extra.includes("self_restate") && sents.length >= 2) {
     const seenStems = new Set(contentWordStems(sents[0]!));
+    const minShared = isGeneralHuman ? 4 : 2;
+    const minRatio = isGeneralHuman ? 0.65 : 0.34;
     for (let idx = 1; idx < sents.length; idx++) {
       const sentStems = contentWordStems(sents[idx]!);
       if (sentStems.length >= 3) {
         const shared = sentStems.filter((stem) => seenStems.has(stem));
-        if (shared.length >= 2 && shared.length / sentStems.length >= 0.34) {
+        if (shared.length >= minShared && shared.length / sentStems.length >= minRatio) {
           violations.push({
             rule: "self_restatement",
             quote: sents[idx]!.slice(0, 60),
@@ -695,35 +846,54 @@ export function checkShortPost(
     }
   }
 
-  if (
-    extra.includes("v6_1_period") &&
-    kind !== "reply" &&
-    countShortPostWords(trimmed) <= 45 &&
-    endsWithPeriod(trimmed) &&
-    !/[a-zA-Z0-9]\.\s*$/.test(srcRaw)
-  ) {
-    violations.push({
-      rule: "v6_1_trailing_period",
-      quote: trimmed.slice(-15),
-      issue:
-        "Short post (<=45 words) ending with a period when source does not. Remove final period.",
-    });
+  if (extra.includes("v6_1_period")) {
+    if (isGeneralHuman) {
+      if (
+        countShortPostWords(trimmed) <= 35 &&
+        endsWithPeriod(trimmed) &&
+        allowances.period_end_allowed === false
+      ) {
+        violations.push({
+          rule: "v6_1_trailing_period",
+          quote: trimmed.slice(-15),
+          issue:
+            "Short post (<=35 words) ends with a trailing period while exemplars do not. Remove final period.",
+        });
+      }
+    } else if (
+      kind !== "reply" &&
+      countShortPostWords(trimmed) <= 45 &&
+      endsWithPeriod(trimmed) &&
+      !/[a-zA-Z0-9]\.\s*$/.test(srcRaw)
+    ) {
+      violations.push({
+        rule: "v6_1_trailing_period",
+        quote: trimmed.slice(-15),
+        issue:
+          "Short post (<=45 words) ending with a period when source does not. Remove final period.",
+      });
+    }
   }
-  if (
-    extra.includes("v6_1_multi_para") &&
-    kind !== "reply" &&
-    !isMultiParagraph(srcRaw) &&
-    isMultiParagraph(trimmed)
-  ) {
-    violations.push({
-      rule: "v6_1_unwarranted_multi_para",
-      quote: "",
-      issue: "Source post is a single paragraph; merge into one tight paragraph.",
-    });
+  if (extra.includes("v6_1_multi_para")) {
+    if (isGeneralHuman) {
+      if (isMultiParagraph(trimmed) && allowances.multi_paragraph_allowed === false) {
+        violations.push({
+          rule: "v6_1_unwarranted_multi_para",
+          quote: "",
+          issue: "Exemplars are single-paragraph; merge into one tight paragraph.",
+        });
+      }
+    } else if (kind !== "reply" && !isMultiParagraph(srcRaw) && isMultiParagraph(trimmed)) {
+      violations.push({
+        rule: "v6_1_unwarranted_multi_para",
+        quote: "",
+        issue: "Source post is a single paragraph; merge into one tight paragraph.",
+      });
+    }
   }
   if (extra.includes("v6_1_oxford3")) {
     const oxfordMatch = trimmed.match(V61_OXFORD3_RE);
-    if (oxfordMatch && !V61_OXFORD3_RE.test(srcRaw)) {
+    if (oxfordMatch && !V61_OXFORD3_RE.test(isGeneralHuman ? combinedSourceLower : srcRaw)) {
       violations.push({
         rule: "v6_1_oxford3_list",
         quote: oxfordMatch[0],
@@ -741,9 +911,53 @@ export function checkShortPost(
       });
     }
   }
+  if (extra.includes("v7_general_buzzword")) {
+    const buzzMatch = trimmed.match(V7_GENERAL_BUZZWORD_RE);
+    if (
+      buzzMatch &&
+      !new RegExp(`\\b${escapeRegex(buzzMatch[0])}\\b`, "i").test(combinedSourceLower)
+    ) {
+      violations.push({
+        rule: "v6_1_abstract_buzzword",
+        quote: buzzMatch[0],
+        issue: `Corporate/AI buzzword ("${buzzMatch[0]}"). Replace with plain wording.`,
+      });
+    }
+  }
+  if (extra.includes("v7_slogan_closer")) {
+    const sloganMatch = trimmed.match(V7_SLOGAN_CLOSER_RE);
+    if (sloganMatch && !combinedSourceLower.includes(sloganMatch[0].toLowerCase())) {
+      violations.push({
+        rule: "v7_slogan_closer",
+        quote: sloganMatch[0],
+        issue: `Slogan/moralizing closer ("${sloganMatch[0]}"). Stop on the concrete point.`,
+      });
+    }
+  }
+  if (extra.includes("v7_quote_praise_opener")) {
+    const praiseMatch = trimmed.match(V7_QUOTE_PRAISE_OPENER_RE);
+    if (praiseMatch && !combinedSourceLower.includes(praiseMatch[0].trim().toLowerCase())) {
+      violations.push({
+        rule: "v7_quote_praise_opener",
+        quote: praiseMatch[0].trim(),
+        issue: `Generic cheerleading quote opener ("${praiseMatch[0].trim()}"). Cut it and lead with the actual reaction.`,
+      });
+    }
+  }
+  if (extra.includes("v7_reply_support_script")) {
+    const supportMatch = trimmed.match(V7_REPLY_SUPPORT_SCRIPT_RE);
+    if (supportMatch && !combinedSourceLower.includes(supportMatch[0].toLowerCase())) {
+      violations.push({
+        rule: "v7_reply_support_script",
+        quote: supportMatch[0],
+        issue: `Support-agent / assistant reply phrasing ("${supportMatch[0]}"). Reply like a person in a thread.`,
+      });
+    }
+  }
   if (extra.includes("v6_1_vague_consensus")) {
     const consMatch = trimmed.match(V61_CONSENSUS_RE);
-    if (consMatch && !srcRaw.toLowerCase().includes(consMatch[0].toLowerCase())) {
+    const refLower = isGeneralHuman ? combinedSourceLower : srcRaw.toLowerCase();
+    if (consMatch && !refLower.includes(consMatch[0].toLowerCase())) {
       violations.push({
         rule: "v6_1_vague_consensus",
         quote: consMatch[0],
@@ -771,9 +985,24 @@ export function checkShortPost(
       });
     }
   }
+  if (extra.includes("v7_gerund")) {
+    const gerundMatch = trimmed.match(V7_PRESS_GERUND_RE);
+    if (
+      gerundMatch &&
+      !V7_PRESS_GERUND_RE.test(ctx.source) &&
+      !combinedSourceLower.includes(gerundMatch[0].trim().toLowerCase())
+    ) {
+      violations.push({
+        rule: "v6_gerund_opener",
+        quote: gerundMatch[0].trim(),
+        issue: `Press-release opener ("${gerundMatch[0].trim()}").`,
+      });
+    }
+  }
   if (extra.includes("v6_parallel")) {
     const parallelMatch = trimmed.match(V6_PARALLEL_RE);
-    if (parallelMatch && !V6_PARALLEL_RE.test(srcRaw)) {
+    const refStr = isGeneralHuman ? combinedSourceLower : srcRaw;
+    if (parallelMatch && !V6_PARALLEL_RE.test(refStr)) {
       violations.push({
         rule: "v6_hedged_parallel",
         quote: parallelMatch[0],
@@ -798,6 +1027,24 @@ export function checkShortPost(
         rule: "v6_decorative_emoji",
         quote: decorEmojis.join(""),
         issue: "Decorative hype emoji not in source.",
+      });
+    }
+  }
+  if (extra.includes("v7_marketing")) {
+    const mktMatch = trimmed.match(V7_MARKETING_RE);
+    if (mktMatch && !combinedSourceLower.includes(mktMatch[0].toLowerCase())) {
+      violations.push({
+        rule: "v6_marketing",
+        quote: mktMatch[0],
+        issue: `Marketing/press-release phrasing ("${mktMatch[0]}").`,
+      });
+    }
+    const decorEmojis = trimmed.match(V6_DECOR_RE) || [];
+    if (decorEmojis.length >= 2) {
+      violations.push({
+        rule: "v6_decorative_emoji",
+        quote: decorEmojis.join(""),
+        issue: "Decorative hype emoji wall.",
       });
     }
   }
@@ -828,11 +1075,15 @@ export function checkShortPost(
       if (tokItem.length < 3 || /^\d+$/.test(tokItem)) continue;
       counts.set(tokItem, (counts.get(tokItem) ?? 0) + 1);
     }
+    const minRepeat = isGeneralHuman ? 4 : 3;
+    const refEntityText = isGeneralHuman ? `${ctx.source} ${ctx.briefJson}` : srcRaw;
     for (const [ent, cnt] of counts.entries()) {
       const srcCnt = (
-        srcRaw.match(new RegExp(`(?<![A-Za-z0-9])${escapeRegex(ent)}(?![A-Za-z0-9])`, "g")) || []
+        refEntityText.match(
+          new RegExp(`(?<![A-Za-z0-9])${escapeRegex(ent)}(?![A-Za-z0-9])`, "g"),
+        ) || []
       ).length;
-      if (cnt >= 3 && cnt > srcCnt) {
+      if (cnt >= minRepeat && cnt > srcCnt) {
         violations.push({
           rule: "v6_1_entity_repeat",
           quote: ent,
@@ -840,6 +1091,17 @@ export function checkShortPost(
         });
         break;
       }
+    }
+  }
+
+  const universalSignals = violations.filter(
+    (violation) => !NON_CORROBORATING_RULES.has(violation.rule),
+  );
+  if (universalSignals.length === 1) {
+    const lone = universalSignals[0]!;
+    const isStacked = (lone.flags ?? []).includes("stacked");
+    if (WEAK_SINGLE_SIGNAL_RULES.has(lone.rule) && !isStacked) {
+      return violations.filter((violation) => violation !== lone);
     }
   }
 
@@ -858,6 +1120,7 @@ export interface RankableShortPostVariant {
   violations: readonly ShortPostViolation[];
   contextOverlapC3?: number;
   words: number;
+  slopScore?: number;
 }
 
 export function rankShortPostVariants<T extends RankableShortPostVariant>(
@@ -870,6 +1133,7 @@ export function rankShortPostVariants<T extends RankableShortPostVariant>(
       STATUS_RANK[left.criticStatus] - STATUS_RANK[right.criticStatus] ||
       (left.contextOverlapC3 ?? 0) - (right.contextOverlapC3 ?? 0) ||
       Math.abs(left.words - targetWords) - Math.abs(right.words - targetWords) ||
+      (left.slopScore ?? 0) - (right.slopScore ?? 0) ||
       left.variant - right.variant,
   );
 }
