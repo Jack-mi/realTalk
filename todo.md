@@ -139,3 +139,12 @@ v6.2 代码在 worktree `~/Projects/realTalk-v6.2` 的 `v6.2` 分支，**未合 
 - **已知臂内差异**：前 35 条 R2 草稿早于 2026-12-12 18:12 的确定性检查器校准，后 55 条在校准后的检查器下生成（此前已记录）。
 - **R2 已冻结**。R3 的两个前置条件（A.8 第 1、2 步）已满足：R2 Dev 报告 COMPLETE 且 reply 仍未修好 → 下一步是 `v7-r3` 分支上的 R3 臂（最后一轮允许的迭代），成本约 $32.06 CatPaw。
 - 证据文件：`~/realtalk-corpus/v7_runs/dev/v7_r2_catpaw/{report.json,summary.md,pooled_decision.md,trials.jsonl,lineups.json,drafts.jsonl}`；日志 `logs/r2_gen_20261213.log`、`logs/r2_gen_pass2_20261213.log`、`logs/r2_eval_20261213.log`、`logs/r2_eval_fill_20261213.log`、`logs/r2_eval_fill2_20261213.log`、`logs/r2_eval_fill3_20261213.log`。
+
+## 2026-12-13 Reply R3 compact 修复版
+
+- `v7_r3c_reply_compact` 在相同 30 个 Dev reply base、固定 R2 lineup 上完成 30/30 生成与 420/420 四裁判盲评。生成统一为 `catpaw-cli/gemini-4-neon` high；裁判全部 low。
+- 保留 ultra-short 的有效压短，同时把 expanded 从 24–48 词（目标 33）调整为 12–28 词（目标 20），regular 调整为 8–22 词（目标 13）；长度视为上限而非填充配额，同质量候选优先贴近自然目标长度，并收紧短 reply 的句末句号与多段放行。
+- 结果：四裁判宏平均 foolScore **66.67%**（R2 60.56%、未修复 R3A 55.83%），3/4 裁判达到 65%；GPT 56.67%、Kimi 65.56%、Hydrogen 67.78%、GLM 76.67%。expanded 从 R3A 53.70% 恢复至 **76.85%**（R2 75.93%）。
+- 安全指标：4-gram 重合均值 0.0131，高重合与 `@`-mention 均为 0，anti-slop 与终检违规均为 0。构建、类型检查与 109 个测试通过，离线 dry-run 无泄漏或重复规则。
+- 注意：该 reply-only lineup 的真人校准抓出率为 0/60，低于目标区间；且最严裁判 GPT 仍低于 60%。因此这是当前 reply 最佳 Dev 版本，不等同于全部泛化门禁已通过。
+- 证据：`~/realtalk-corpus/v7_runs/dev/v7_r3c_reply_compact/{report.json,report.md,trials.jsonl,drafts.jsonl}`。

@@ -5,13 +5,18 @@ import {
   checkShortPost,
   computeSurfaceAllowances,
   computeTokenOverlap,
+  type CorpusSurfaceRates,
   countShortPostWords,
+  endsWithPeriod,
   extractCleanSpecificsForPack,
   hasAtMentions,
+  isMultiParagraph,
   type Lang,
   type MasterBrief,
   type RetrievedExemplar,
   rankShortPostVariants,
+  SHORT_POST_EMOJI_OPENER_RE,
+  SHORT_POST_EMOJI_RE,
   type ShortPostCheckContext,
   type ShortPostGroundingPack,
   type ShortPostKind,
@@ -21,11 +26,53 @@ import {
   type StyleSynthesisMode,
   type SurfaceAllowances,
   scanAntiSlop,
+  startsWithLowercase,
   stripAtMentions,
   type TokenUsage,
 } from "@realtalk/core";
 import { addTokenUsage } from "../llm/index.js";
 import type { RealTalkStore } from "../store/index.js";
+
+const CORPUS_SURFACE_RATES_CACHE = new WeakMap<
+  RealTalkStore,
+  Map<string, CorpusSurfaceRates | null>
+>();
+
+export function getCorpusSurfaceRates(
+  store: RealTalkStore,
+  styleId: string,
+): CorpusSurfaceRates | undefined {
+  let styleMap = CORPUS_SURFACE_RATES_CACHE.get(store);
+  if (!styleMap) {
+    styleMap = new Map();
+    CORPUS_SURFACE_RATES_CACHE.set(store, styleMap);
+  }
+  if (styleMap.has(styleId)) {
+    return styleMap.get(styleId) ?? undefined;
+  }
+  const allDocs = store.listDocuments(styleId, { isHeldOut: false, lang: "en" });
+  const xDocs = allDocs.filter((doc) => doc.channel === "x");
+  const docs = xDocs.length > 0 ? xDocs : allDocs;
+  const texts = docs.map((doc) => doc.cleanText.trim()).filter(Boolean);
+  if (texts.length === 0) {
+    styleMap.set(styleId, null);
+    return undefined;
+  }
+  const n = texts.length;
+  const round3 = (count: number): number => Math.round((count / n) * 1000) / 1000;
+  const rates: CorpusSurfaceRates = {
+    emoji: round3(texts.filter((text) => (text.match(SHORT_POST_EMOJI_RE) || []).length > 0).length),
+    emoji_opener: round3(texts.filter((text) => SHORT_POST_EMOJI_OPENER_RE.test(text)).length),
+    exclamation: round3(texts.filter((text) => text.includes("!")).length),
+    hashtag: round3(texts.filter((text) => /(?<!\w)#\w/.test(text)).length),
+    period_end: round3(texts.filter(endsWithPeriod).length),
+    multi_paragraph: round3(texts.filter(isMultiParagraph).length),
+    lowercase_start: round3(texts.filter(startsWithLowercase).length),
+    n,
+  };
+  styleMap.set(styleId, rates);
+  return rates;
+}
 
 const PACK_STOP_WORDS = new Set(
   "the a an and or but of to in on at for with by from as is are was were be been it its this that these those i you we they he she my your our their not no so if then than too very just can will would should could do does did have has had get gets got more most some any all out up down over into about like really still also even only one".split(
@@ -139,7 +186,9 @@ export function formatShortPostExtraPrompt(ctx: ShortPostPromptContext): string 
 
   if (ctx.allowances) {
     const header = isGeneralHuman
-      ? "SURFACE ALLOWANCES (derived by code from the 4 style-cohesive human EXEMPLARS; never mirror source layout):"
+      ? ctx.allowances.corpus_rates
+        ? "SURFACE ALLOWANCES (derived by code from the 4 style-cohesive human EXEMPLARS and corpus rates; never mirror source layout):"
+        : "SURFACE ALLOWANCES (derived by code from the 4 style-cohesive human EXEMPLARS; never mirror source layout):"
       : "AUTHOR SURFACE ALLOWANCES (derived by code from the 4 EXEMPLARS only, NOT from the source post):";
     parts.push(`${header}\n${JSON.stringify(ctx.allowances)}`);
   }
@@ -191,7 +240,11 @@ export function formatShortPostExtraPrompt(ctx: ShortPostPromptContext): string 
     const targetNote = ctx.targetLengthRange
       ? `TARGET LENGTH: ~${ctx.targetLengthRange.target} words (range ${ctx.targetLengthRange.min}–${ctx.targetLengthRange.max}). `
       : "";
-    parts.push(`${targetNote}HARD MAX: ${ctx.hardMaxWords} words.`);
+    const noPaddingNote =
+      ctx.kind === "reply"
+        ? "LENGTH IS A CEILING, NOT A QUOTA: stop as soon as the situated point lands; a shorter complete reply beats a padded range-filling explanation. "
+        : "";
+    parts.push(`${targetNote}${noPaddingNote}HARD MAX: ${ctx.hardMaxWords} words.`);
   } else if (
     ctx.kind !== "original" &&
     ctx.sourceWords !== undefined &&
@@ -278,8 +331,13 @@ export async function executeShortPostVariantsPipeline(params: {
 }> {
   const synthesisMode: StyleSynthesisMode =
     params.synthesisMode ?? params.profile?.synthesisMode ?? "single_author";
+  const corpusRates =
+    synthesisMode === "general_human" && params.kind === "reply"
+      ? getCorpusSurfaceRates(params.store, params.styleId)
+      : undefined;
   const allowances = computeSurfaceAllowances(params.exemplars, params.kind, params.sourceText, {
     synthesisMode,
+    corpusRates,
   });
   const groundingPack = buildShortPostGroundingPack({
     store: params.store,
@@ -395,8 +453,11 @@ export async function executeShortPostVariantsPipeline(params: {
     }),
   );
 
-  const rankingTargetWords = params.targetLengthRange?.target ?? sourceWords;
-  const ranked = rankShortPostVariants(outcomes, rankingTargetWords);
+  const rankingTarget =
+    params.kind === "reply" && params.targetLengthRange
+      ? params.targetLengthRange
+      : (params.targetLengthRange?.target ?? sourceWords);
+  const ranked = rankShortPostVariants(outcomes, rankingTarget);
   const totalUsage = ranked.reduce<TokenUsage>((acc, item) => addTokenUsage(acc, item.usage), {
     input: 0,
     output: 0,

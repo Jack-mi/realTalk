@@ -16,13 +16,16 @@ import {
   aggregateMultiJudgeTrials,
   buildGeneralHumanLineups,
   buildShortPostGroundingPack,
+  classifyReplyLengthBucket,
   computeMcNemarExactP,
   computeSafetyMetrics,
   computeWilsonCI,
+  EN_PROMPT_TRACK,
   evaluateV7Acceptance,
   executeShortPostVariantsPipeline,
   formatContextVisibleLineupSlots,
   formatShortPostExtraPrompt,
+  getCorpusSurfaceRates,
   HttpLlmClient,
   MockLlmClient,
   MultiJudgeRunner,
@@ -1022,4 +1025,276 @@ describe("v7 general_human distillation, cohesive retrieval & multi-judge blind 
       expect(backupCalls).toBe(0);
     },
   );
+
+  it("upgrades reply general_human prompts to v7.3 while keeping original and quote frozen at v7.1", () => {
+    const channelSpec = getChannelSpec("x");
+    const origWriter = EN_PROMPT_TRACK.buildWriterSystem({
+      channelSpec,
+      register: "editorial",
+      synthesisMode: "general_human",
+      shortPostKind: "original",
+    });
+    const quoteWriter = EN_PROMPT_TRACK.buildWriterSystem({
+      channelSpec,
+      register: "editorial",
+      synthesisMode: "general_human",
+      shortPostKind: "quote",
+    });
+    const replyWriter = EN_PROMPT_TRACK.buildWriterSystem({
+      channelSpec,
+      register: "editorial",
+      synthesisMode: "general_human",
+      shortPostKind: "reply",
+    });
+    const replyCritic = EN_PROMPT_TRACK.buildCriticSystem({
+      channelSpec,
+      register: "editorial",
+      synthesisMode: "general_human",
+      shortPostKind: "reply",
+    });
+    const replySpan = EN_PROMPT_TRACK.buildSpanRewriterSystem({
+      channelSpec,
+      register: "editorial",
+      synthesisMode: "general_human",
+      shortPostKind: "reply",
+    });
+
+    expect(origWriter).toContain("GENERAL-HUMAN X ORIGINAL-POST RULES (v7.1");
+    expect(quoteWriter).toContain("GENERAL-HUMAN X QUOTE-POST RULES (v7.1");
+    expect(replyWriter).toContain("GENERAL-HUMAN X REPLY RULES (v7.3");
+    expect(replyWriter).toContain("SURFACE VARIETY");
+    expect(replyWriter).toContain("NO BALANCED APHORISM CADENCE");
+    expect(replyCritic).toContain("GENERAL-HUMAN X REPLY CHECK (v7.3");
+    expect(replyCritic).toContain("(l)");
+    expect(replySpan).toContain("GENERAL-HUMAN X REPLY RULES (v7.3)");
+  });
+
+  it("caches corpus surface rates per store via WeakMap and applies corpus-blended allowances + range-aware ranking for replies", async () => {
+    const storeA = new RealTalkStore(":memory:");
+    const storeB = new RealTalkStore(":memory:");
+    const styleId = "x-human-reply";
+    storeA.createStyle({ id: styleId, name: "Reply A" });
+    storeB.createStyle({ id: styleId, name: "Reply B" });
+
+    const trainPostsA = [
+      "Wait, really?! That broke overnight",
+      "Same thing happened to me! Wild",
+      "First line here\n\nSecond thought right below",
+      "Honestly feels way faster now 😂",
+      "Yep tested it on 14k rows.",
+    ];
+    trainPostsA.forEach((text, i) => {
+      storeA.insertDocumentWithChunks({
+        doc: {
+          id: `a_${i}`,
+          styleId,
+          sourceType: "text",
+          sourceRef: `author${i}__${i}`,
+          sourceLabel: `author${i}__${i}`,
+          title: `author${i}__${i}`,
+          contentHash: `ha_${i}`,
+          clusterId: `ca_${i}`,
+          lang: "en",
+          channel: "x",
+          isHeldOut: 0,
+          rawText: text,
+          cleanText: text,
+          unitCount: countShortPostWords(text),
+        },
+        chunks: [
+          {
+            id: `ac_${i}`,
+            channel: "x",
+            lang: "en",
+            isHeldOut: 0,
+            chunkIndex: 0,
+            text,
+            segTokens: text.toLowerCase(),
+          },
+        ],
+      });
+    });
+    storeB.insertDocumentWithChunks({
+      doc: {
+        id: "b_0",
+        styleId,
+        sourceType: "text",
+        sourceRef: "plain__0",
+        sourceLabel: "plain__0",
+        title: "plain__0",
+        contentHash: "hb_0",
+        clusterId: "cb_0",
+        lang: "en",
+        channel: "x",
+        isHeldOut: 0,
+        rawText: "plain reply without punctuation",
+        cleanText: "plain reply without punctuation",
+        unitCount: 4,
+      },
+      chunks: [
+        {
+          id: "bc_0",
+          channel: "x",
+          lang: "en",
+          isHeldOut: 0,
+          chunkIndex: 0,
+          text: "plain reply without punctuation",
+          segTokens: "plain reply",
+        },
+      ],
+    });
+
+    const ratesA = getCorpusSurfaceRates(storeA, styleId);
+    const ratesB = getCorpusSurfaceRates(storeB, styleId);
+    expect(ratesA?.n).toBe(5);
+    expect(ratesA?.exclamation).toBe(0.4);
+    expect(ratesA?.emoji).toBe(0.2);
+    expect(ratesA?.multi_paragraph).toBe(0.2);
+    expect(ratesB?.n).toBe(1);
+    expect(ratesB?.exclamation).toBe(0);
+
+    const brief: MasterBrief = {
+      thesis: "sqlite handles small lookups fine",
+      targetAudience: "X readers",
+      keyEvidence: [],
+      stance: "short agreement",
+      constraints: [],
+      concreteFacts: ["sqlite", "14k"],
+      primaryQuotes: [],
+      artifacts: [],
+    };
+    const exemplars = [
+      { chunkId: "e1", documentId: "d1", sourceLabel: "u1__1", lang: "en" as const, text: "plain one", score: 1, fallbackChannel: false },
+      { chunkId: "e2", documentId: "d2", sourceLabel: "u2__2", lang: "en" as const, text: "plain two", score: 1, fallbackChannel: false },
+      { chunkId: "e3", documentId: "d3", sourceLabel: "u3__3", lang: "en" as const, text: "plain three", score: 1, fallbackChannel: false },
+      { chunkId: "e4", documentId: "d4", sourceLabel: "u4__4", lang: "en" as const, text: "plain four", score: 1, fallbackChannel: false },
+    ];
+    const candidateTexts = [
+      "sqlite is genuinely transformative on 14k rows", // inside range (7w) but slop
+      "sqlite handles 14k rows fine without Redis", // inside range (7w), 0 slop
+      "sqlite handles 14k rows fine without needing a separate Redis cluster running on another box at all", // outside range
+    ];
+    const pipeline = await executeShortPostVariantsPipeline({
+      store: storeA,
+      styleId,
+      kind: "reply",
+      brief,
+      exemplars,
+      sourceText: "sqlite is enough for 14k rows",
+      contextText: "Should I spin up Redis for 14k rows?",
+      maxVariants: 3,
+      synthesisMode: "general_human",
+      targetLengthRange: { min: 5, target: 8, max: 12 },
+      deps: {
+        runWriterStep: async ({ variantIndex }) => ({
+          rawText: candidateTexts[variantIndex - 1]!,
+          usage: { input: 10, output: 10 },
+          model: "mock",
+          family: "google",
+        }),
+        runCriticStep: async ({ draftText }) => ({
+          text: draftText,
+          status: "PASS",
+          rounds: 1,
+          remainingIssues: [],
+          usage: { input: 10, output: 10 },
+          criticModel: "mock",
+          criticFamily: "google",
+        }),
+        runSpanRewriteStep: async ({ draftText }) => ({
+          rawText: draftText,
+          usage: { input: 0, output: 0 },
+          model: "mock",
+          family: "google",
+        }),
+      },
+    });
+
+    expect(pipeline.allowances.corpus_rates?.n).toBe(5);
+    expect(pipeline.allowances.exclamation_max).toBe(1);
+    expect(pipeline.allowances.emoji_max).toBe(1);
+    expect(pipeline.winner.variant).toBe(2);
+    const extraPrompt = formatShortPostExtraPrompt({
+      kind: "reply",
+      synthesisMode: "general_human",
+      allowances: pipeline.allowances,
+    });
+    expect(extraPrompt).toContain("EXEMPLARS and corpus rates");
+
+    storeA.close();
+    storeB.close();
+  });
+
+  it("uses 3-bucket reply length classification and register cohesion in retrieval", async () => {
+    expect(classifyReplyLengthBucket(7)).toBe("ultra_short");
+    expect(classifyReplyLengthBucket(17)).toBe("regular");
+    expect(classifyReplyLengthBucket(30)).toBe("expanded");
+
+    const store = new RealTalkStore(":memory:");
+    const styleId = "x-human-reply";
+    store.createStyle({ id: styleId, name: "Reply Retrieval" });
+
+    const docs = [
+      { id: "u1", author: "a1", text: "sqlite cache works fine here?" },
+      { id: "u2", author: "a2", text: "sqlite cache breaks on writes?" },
+      { id: "u3", author: "a3", text: "sqlite cache needs WAL?" },
+      { id: "u4", author: "a4", text: "sqlite cache stays fast?" },
+      {
+        id: "e1",
+        author: "b1",
+        text: "sqlite cache handles reads cleanly when you keep transactions tiny and avoid long write locks across twenty concurrent background worker processes every night.",
+      },
+      {
+        id: "e2",
+        author: "b2",
+        text: "sqlite cache makes total sense for small lookup tables once you enable WAL mode and keep your schema migrations simple without extra operational overhead.",
+      },
+    ];
+    for (const d of docs) {
+      store.insertDocumentWithChunks({
+        doc: {
+          id: d.id,
+          styleId,
+          sourceType: "text",
+          sourceRef: `${d.author}__${d.id}`,
+          sourceLabel: `${d.author}__${d.id}`,
+          title: `${d.author}__${d.id}`,
+          contentHash: `hr_${d.id}`,
+          clusterId: `cr_${d.id}`,
+          lang: "en",
+          channel: "x",
+          isHeldOut: 0,
+          rawText: d.text,
+          cleanText: d.text,
+          unitCount: countShortPostWords(d.text),
+        },
+        chunks: [
+          {
+            id: `c_${d.id}`,
+            channel: "x",
+            lang: "en",
+            isHeldOut: 0,
+            chunkIndex: 0,
+            text: d.text,
+            segTokens: d.text.toLowerCase(),
+          },
+        ],
+      });
+    }
+
+    const retrieval = new SqliteRetrievalService(store);
+    const ultraPicked = await retrieval.search({
+      styleId,
+      query: "sqlite cache",
+      lang: "en",
+      channel: "x",
+      limit: 4,
+      targetLength: 8,
+      cohesiveStyle: true,
+      shortPostKind: "reply",
+    });
+    expect(ultraPicked).toHaveLength(4);
+    expect(ultraPicked.every((ex) => classifyReplyLengthBucket(countShortPostWords(ex.text)) === "ultra_short")).toBe(true);
+    store.close();
+  });
 });

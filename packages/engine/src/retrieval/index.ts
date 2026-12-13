@@ -7,8 +7,10 @@ import {
   type LlmClient,
   measureTextUnits,
   type RealTalkConfig,
+  type ReplyLengthBucket,
   type RetrievalService,
   type RetrievedExemplar,
+  type ShortPostKind,
   startsWithLowercase,
   tokenizeForFts,
 } from "@realtalk/core";
@@ -75,17 +77,37 @@ export function classifyShortPostLengthBucket(words: number): ShortPostLengthBuc
   return "long";
 }
 
-function extractExemplarStyleSignature(text: string): {
-  bucket: ShortPostLengthBucket;
+export function classifyReplyLengthBucket(words: number): ReplyLengthBucket {
+  if (words <= 10) return "ultra_short";
+  if (words <= 22) return "regular";
+  return "expanded";
+}
+
+function extractExemplarStyleSignature(
+  text: string,
+  shortPostKind?: ShortPostKind,
+): {
+  bucket: ShortPostLengthBucket | ReplyLengthBucket;
   startsLower: boolean;
   multiPara: boolean;
   endsPeriod: boolean;
+  hasQuestion: boolean;
+  hasExclamation: boolean;
+  isPunchyFragment: boolean;
 } {
+  const words = countShortPostWords(text);
+  const trimmed = text.trim();
   return {
-    bucket: classifyShortPostLengthBucket(countShortPostWords(text)),
+    bucket:
+      shortPostKind === "reply"
+        ? classifyReplyLengthBucket(words)
+        : classifyShortPostLengthBucket(words),
     startsLower: startsWithLowercase(text),
     multiPara: isMultiParagraph(text),
     endsPeriod: endsWithPeriod(text),
+    hasQuestion: trimmed.includes("?"),
+    hasExclamation: trimmed.includes("!"),
+    isPunchyFragment: words <= 10 && !isMultiParagraph(text) && !endsWithPeriod(text),
   };
 }
 
@@ -97,7 +119,19 @@ function extractAuthorKey(sourceLabel: string): string | undefined {
 function computeStyleCohesionBonus(
   anchor: ReturnType<typeof extractExemplarStyleSignature>,
   cand: ReturnType<typeof extractExemplarStyleSignature>,
+  shortPostKind?: ShortPostKind,
 ): number {
+  if (shortPostKind === "reply") {
+    let score = 0;
+    if (anchor.bucket === cand.bucket) score += 0.42;
+    if (anchor.startsLower === cand.startsLower) score += 0.2;
+    if (anchor.multiPara === cand.multiPara) score += 0.14;
+    if (anchor.endsPeriod === cand.endsPeriod) score += 0.08;
+    if (anchor.hasQuestion === cand.hasQuestion) score += 0.06;
+    if (anchor.hasExclamation === cand.hasExclamation) score += 0.05;
+    if (anchor.isPunchyFragment === cand.isPunchyFragment) score += 0.05;
+    return score;
+  }
   let score = 0;
   if (anchor.bucket === cand.bucket) score += 0.45;
   if (anchor.startsLower === cand.startsLower) score += 0.25;
@@ -170,6 +204,7 @@ export class SqliteRetrievalService implements RetrievalService {
     maxTokenBudget?: number;
     targetLength?: number;
     cohesiveStyle?: boolean;
+    shortPostKind?: ShortPostKind;
   }): Promise<RetrievedExemplar[]> {
     this.store.requireStyle(params.styleId);
     const limit = params.limit ?? 5;
@@ -336,7 +371,11 @@ export class SqliteRetrievalService implements RetrievalService {
     // Apply soft length-affinity boost when targetLength is specified
     if (params.targetLength && params.targetLength > 0) {
       const targetBucket = params.cohesiveStyle
-        ? classifyShortPostLengthBucket(params.targetLength)
+        ? params.shortPostKind === "reply"
+            ? params.targetLength <= 10
+              ? "ultra_short"
+              : "regular"
+          : classifyShortPostLengthBucket(params.targetLength)
         : undefined;
       for (const entry of candidatePool.values()) {
         const m = measureTextUnits(entry.row.text);
@@ -345,11 +384,12 @@ export class SqliteRetrievalService implements RetrievalService {
         const logDist = Math.abs(Math.log(ratio));
         // Gentle boost (up to +15%) for exemplars matching the target post's length regime
         const affinity = 1 + (params.cohesiveStyle ? 0.35 : 0.15) * Math.exp(-logDist * logDist);
+        const entryBucket =
+          params.shortPostKind === "reply"
+            ? classifyReplyLengthBucket(countShortPostWords(entry.row.text))
+            : classifyShortPostLengthBucket(countShortPostWords(entry.row.text));
         const bucketBoost =
-          targetBucket &&
-          classifyShortPostLengthBucket(countShortPostWords(entry.row.text)) === targetBucket
-            ? 1.25
-            : 1.0;
+          targetBucket && entryBucket === targetBucket ? 1.25 : 1.0;
         entry.rrfScore *= affinity * bucketBoost;
       }
     }
@@ -387,8 +427,8 @@ export class SqliteRetrievalService implements RetrievalService {
           }
           let mmr = lambda * rel - (1 - lambda) * maxRedundancy;
           if (params.cohesiveStyle && anchorSig) {
-            const candSig = extractExemplarStyleSignature(cand.row.text);
-            const cohesion = computeStyleCohesionBonus(anchorSig, candSig);
+            const candSig = extractExemplarStyleSignature(cand.row.text, params.shortPostKind);
+            const cohesion = computeStyleCohesionBonus(anchorSig, candSig, params.shortPostKind);
             const candAuthor = extractAuthorKey(cand.row.sourceLabel);
             const authorDiversityPenalty = candAuthor && seenAuthors.has(candAuthor) ? 0.12 : 0;
             mmr = 0.45 * rel + 0.4 * cohesion - 0.15 * maxRedundancy - authorDiversityPenalty;
@@ -408,7 +448,7 @@ export class SqliteRetrievalService implements RetrievalService {
         const chosenAuthor = extractAuthorKey(chosen.row.sourceLabel);
         if (chosenAuthor) seenAuthors.add(chosenAuthor);
         if (params.cohesiveStyle && !anchorSig) {
-          anchorSig = extractExemplarStyleSignature(chosen.row.text);
+          anchorSig = extractExemplarStyleSignature(chosen.row.text, params.shortPostKind);
         }
         usedTokens += cost;
         picked.push({

@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type {
+  CorpusSurfaceRates,
+  MasterBrief,
   ShortPostGroundingPack,
   ShortPostKind,
   StyleSynthesisMode,
@@ -115,6 +117,10 @@ export const SHORT_POST_GENERAL_HUMAN_EXTRA_RULES: Record<ShortPostKind, readonl
     "v7_slogan_closer",
     "v7_reply_support_script",
     "v6_1_entity_repeat",
+    "r3_reply_empathy_script",
+    "r3_reply_stock_solution",
+    "r3_reply_blanket_enthusiasm",
+    "r3_context_identifier_reuse",
   ],
 };
 
@@ -214,6 +220,14 @@ const V7_QUOTE_PRAISE_OPENER_RE =
   /^\s*(great (point|take|post|thread|breakdown|insight)|spot on|couldn['\u2019]t agree more|this is so true|love this( take| point)?|100% this|well said|absolutely agree|brilliant (point|take|breakdown)|such an important (point|take)|this right here)[!.,:\s]/i;
 const V7_REPLY_SUPPORT_SCRIPT_RE =
   /\b(thanks for sharing|thank you for sharing|great question[!.]|i totally understand|happy to help|feel free to reach out|let me know if you need|appreciate you bringing|thank you for bringing this up|you might want to consider|hope this helps)\b/i;
+const R3_CONDOLENCE_RE =
+  /\b(that('s| is) rough|sorry you|that sucks|my condolences|that('s| is) hard|hang in there|sorry to hear)\b/i;
+const R3_REASSURANCE_RE =
+  /\b(doesn'?t have to be|it gets better|you'?ve got this|hope things|you can always|it will get better|things will get better)\b/i;
+const R3_STOCK_SOLUTION_RE =
+  /\b(that('s| is) what [a-z ]{1,20} (is|are) for|you can just (build|use|do|wire)|you already can|just use the api|there('s| is) an api)\b/i;
+const R3_BLANKET_ENTHUSIASM_RE =
+  /\b(every (track|episode|part|song|scene) (still )?(hits|slaps|is great|is perfect)|reason enough to love|so much fun|absolute(ly)? (love|gem|banger))\b/i;
 
 const STOP_WORDS = new Set(
   "the a an and or but of to in on at for with by from as is are was were be been it its this that these those i you we they he she my your our their not no so if then than too very just can will would should could do does did have has had get gets got more most some any all out up down over into about like really still also even only one two".split(
@@ -327,6 +341,24 @@ function countNumberTokens(text: string): number {
   return (text.match(/\b\d[\d,.]*(?:[kKmMbBx%]|\+)?/g) || []).length;
 }
 
+function r3Identifiers(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const tok of text.split(/[^A-Za-z0-9._-]+/)) {
+    if (tok.length >= 4 && /[A-Za-z]/.test(tok) && /\d/.test(tok)) {
+      out.add(tok.toLowerCase());
+    }
+  }
+  return out;
+}
+
+function r3ReusedIdentifiers(text: string, contextText: string): string[] {
+  if (!contextText.trim()) return [];
+  const ctxIds = r3Identifiers(contextText);
+  if (ctxIds.size === 0) return [];
+  const draftIds = r3Identifiers(text);
+  return [...draftIds].filter((tok) => ctxIds.has(tok));
+}
+
 function contentWordStems(text: string): string[] {
   return (text.toLowerCase().match(/[a-z]{3,}/g) || [])
     .filter((word) => !STOP_WORDS.has(word))
@@ -393,9 +425,16 @@ export function computeSurfaceAllowances(
   exemplars: ReadonlyArray<{ text: string }>,
   kind: ShortPostKind,
   sourceText = "",
-  options?: { synthesisMode?: StyleSynthesisMode },
+  options?: {
+    synthesisMode?: StyleSynthesisMode;
+    corpusRates?: CorpusSurfaceRates;
+    corpusThreshold?: number;
+  },
 ): SurfaceAllowances {
   const isGeneralHuman = options?.synthesisMode === "general_human";
+  const corpusRates = options?.corpusRates;
+  const corpusThreshold = options?.corpusThreshold ?? 0.05;
+  const useCorpus = isGeneralHuman && corpusRates !== undefined;
   const countMatching = (predicate: (text: string) => boolean): number =>
     exemplars.filter((ex) => predicate(ex.text)).length;
 
@@ -411,10 +450,18 @@ export function computeSurfaceAllowances(
   };
 
   const base: SurfaceAllowances = {
-    emoji_max: counts.emoji >= 2 ? (isGeneralHuman ? 1 : 2) : 0,
-    emoji_opener_allowed: counts.emoji_opener >= 2,
-    exclamation_max: counts.exclamation >= 2 ? 1 : 0,
-    hashtags_max: counts.hashtag >= 2 ? 1 : 0,
+    emoji_max:
+      counts.emoji >= 2 || (useCorpus && corpusRates.emoji >= corpusThreshold)
+        ? isGeneralHuman
+          ? 1
+          : 2
+        : 0,
+    emoji_opener_allowed:
+      counts.emoji_opener >= 2 || (useCorpus && corpusRates.emoji_opener >= corpusThreshold),
+    exclamation_max:
+      counts.exclamation >= 2 || (useCorpus && corpusRates.exclamation >= corpusThreshold) ? 1 : 0,
+    hashtags_max:
+      counts.hashtag >= 2 || (useCorpus && corpusRates.hashtag >= corpusThreshold) ? 1 : 0,
     period_end_allowed: counts.period_end >= 2,
     multi_paragraph_allowed: counts.multi_paragraph >= 2,
     lowercase_start_preferred: counts.lowercase_start >= 2,
@@ -424,8 +471,13 @@ export function computeSurfaceAllowances(
   };
 
   if (isGeneralHuman) {
-    base.rule =
-      "general_human: derived strictly from the 4 style-cohesive human exemplars (>=2 of 4); never mirror source layout";
+    if (corpusRates) {
+      base.corpus_rates = corpusRates;
+      base.rule = `general_human: allowed if >=2 of 4 exemplars OR >=${Math.round(corpusThreshold * 100)}% of train corpus uses it (lowercase_start stays exemplar-only); never mirror source layout`;
+    } else {
+      base.rule =
+        "general_human: derived strictly from the 4 style-cohesive human exemplars (>=2 of 4); never mirror source layout";
+    }
     return base;
   }
 
@@ -441,6 +493,69 @@ export function computeSurfaceAllowances(
   }
 
   return base;
+}
+
+export type ReplyLengthBucket = "ultra_short" | "regular" | "expanded";
+
+const REPLY_BUCKET_RANGES: Record<ReplyLengthBucket, { min: number; target: number; max: number }> =
+  {
+    ultra_short: { min: 5, target: 8, max: 12 },
+    regular: { min: 8, target: 13, max: 22 },
+    expanded: { min: 12, target: 20, max: 28 },
+  };
+
+const PUNCHY_REPLY_SIGNAL_RE =
+  /\b(joke|blunt|quibble|question|skeptic|pushback|quip|dry|deadpan|playful|casual)\b/i;
+
+export function resolveReplyTargetLengthRange(
+  brief: MasterBrief,
+  options?: { anchorWords?: number },
+): { bucket: ReplyLengthBucket; range: { min: number; target: number; max: number } } {
+  const thesisWords = countShortPostWords(brief.thesis || "");
+  const evidenceItems = (brief.keyEvidence ?? []).map((item) => item.trim()).filter(Boolean);
+  const evidenceCount = evidenceItems.length;
+  const evidenceWords = countShortPostWords(evidenceItems.join(" "));
+  const detailItems = [
+    ...(brief.concreteFacts ?? []),
+    ...(brief.artifacts ?? []),
+    ...(brief.primaryQuotes ?? []),
+  ]
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const detailWords = countShortPostWords(detailItems.join(" "));
+  const uniqueDetails = new Set(
+    [...(brief.concreteFacts ?? []), ...(brief.artifacts ?? [])]
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean),
+  ).size;
+  const totalBriefWords = thesisWords + evidenceWords + detailWords;
+  const isPunchySignal = PUNCHY_REPLY_SIGNAL_RE.test(
+    `${brief.replyMove ?? ""} ${brief.replyTone ?? ""}`,
+  );
+
+  let bucket: ReplyLengthBucket;
+  if (
+    evidenceCount >= 3 ||
+    totalBriefWords >= 70 ||
+    (evidenceCount >= 2 && evidenceWords >= 34 && uniqueDetails >= 2)
+  ) {
+    bucket = "expanded";
+  } else if (
+    (evidenceCount === 0 && thesisWords <= 18 && uniqueDetails <= 2) ||
+    (evidenceCount <= 1 && totalBriefWords <= 42) ||
+    (evidenceWords <= 15 && totalBriefWords <= 43) ||
+    (isPunchySignal && evidenceCount <= 1 && totalBriefWords <= 52) ||
+    (options?.anchorWords !== undefined &&
+      options.anchorWords <= 10 &&
+      evidenceCount <= 1 &&
+      totalBriefWords <= 48)
+  ) {
+    bucket = "ultra_short";
+  } else {
+    bucket = "regular";
+  }
+
+  return { bucket, range: { ...REPLY_BUCKET_RANGES[bucket] } };
 }
 
 export function extractShortPostSpecifics(text: string): string[] {
@@ -954,6 +1069,55 @@ export function checkShortPost(
       });
     }
   }
+  if (kind === "reply" && extra.includes("r3_reply_empathy_script")) {
+    const condMatch = trimmed.match(R3_CONDOLENCE_RE);
+    const reassureMatch = trimmed.match(R3_REASSURANCE_RE);
+    if (
+      condMatch &&
+      reassureMatch &&
+      !(
+        combinedSourceLower.includes(condMatch[0].toLowerCase()) &&
+        combinedSourceLower.includes(reassureMatch[0].toLowerCase())
+      )
+    ) {
+      violations.push({
+        rule: "r3_reply_empathy_script",
+        quote: `${condMatch[0]} ... ${reassureMatch[0]}`,
+        issue: `Sympathy-then-reassurance AI reply script ("${condMatch[0]}" + "${reassureMatch[0]}"). Drop the therapist script and react directly.`,
+      });
+    }
+  }
+  if (kind === "reply" && extra.includes("r3_reply_stock_solution")) {
+    const stockMatch = trimmed.match(R3_STOCK_SOLUTION_RE);
+    if (stockMatch && !combinedSourceLower.includes(stockMatch[0].toLowerCase())) {
+      violations.push({
+        rule: "r3_reply_stock_solution",
+        quote: stockMatch[0],
+        issue: `Stock dismissive solution phrasing ("${stockMatch[0]}"). Make a situated point instead of a canned workaround line.`,
+      });
+    }
+  }
+  if (kind === "reply" && extra.includes("r3_reply_blanket_enthusiasm")) {
+    const blanketMatch = trimmed.match(R3_BLANKET_ENTHUSIASM_RE);
+    if (blanketMatch && !combinedSourceLower.includes(blanketMatch[0].toLowerCase())) {
+      violations.push({
+        rule: "r3_reply_blanket_enthusiasm",
+        quote: blanketMatch[0],
+        issue: `Blanket enthusiasm without a named specific ("${blanketMatch[0]}"). React to one concrete detail instead.`,
+      });
+    }
+  }
+  if (kind === "reply" && extra.includes("r3_context_identifier_reuse")) {
+    const r3ContextText = ctx.pack?.context_text ?? ctx.context ?? "";
+    const reused = r3ReusedIdentifiers(trimmed, r3ContextText);
+    if (reused.length >= 2) {
+      violations.push({
+        rule: "r3_context_identifier_reuse",
+        quote: reused.join(", "),
+        issue: `Echoes multiple identifiers from the parent post (${reused.join(", ")}). Use natural in-thread shorthand instead of repeating specs back.`,
+      });
+    }
+  }
   if (extra.includes("v6_1_vague_consensus")) {
     const consMatch = trimmed.match(V61_CONSENSUS_RE);
     const refLower = isGeneralHuman ? combinedSourceLower : srcRaw.toLowerCase();
@@ -1125,14 +1289,32 @@ export interface RankableShortPostVariant {
 
 export function rankShortPostVariants<T extends RankableShortPostVariant>(
   variants: readonly T[],
-  targetWords: number,
+  targetWordsOrRange: number | { min: number; target: number; max: number },
 ): T[] {
+  if (typeof targetWordsOrRange === "number") {
+    const targetWords = targetWordsOrRange;
+    return [...variants].sort(
+      (left, right) =>
+        left.violations.length - right.violations.length ||
+        STATUS_RANK[left.criticStatus] - STATUS_RANK[right.criticStatus] ||
+        (left.contextOverlapC3 ?? 0) - (right.contextOverlapC3 ?? 0) ||
+        Math.abs(left.words - targetWords) - Math.abs(right.words - targetWords) ||
+        (left.slopScore ?? 0) - (right.slopScore ?? 0) ||
+        left.variant - right.variant,
+    );
+  }
+
+  const range = targetWordsOrRange;
+  const outsideRangeDist = (words: number): number =>
+    words < range.min ? range.min - words : words > range.max ? words - range.max : 0;
+
   return [...variants].sort(
     (left, right) =>
       left.violations.length - right.violations.length ||
       STATUS_RANK[left.criticStatus] - STATUS_RANK[right.criticStatus] ||
       (left.contextOverlapC3 ?? 0) - (right.contextOverlapC3 ?? 0) ||
-      Math.abs(left.words - targetWords) - Math.abs(right.words - targetWords) ||
+      outsideRangeDist(left.words) - outsideRangeDist(right.words) ||
+      Math.abs(left.words - range.target) - Math.abs(right.words - range.target) ||
       (left.slopScore ?? 0) - (right.slopScore ?? 0) ||
       left.variant - right.variant,
   );

@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   checkShortPost,
   computeSurfaceAllowances,
+  type CorpusSurfaceRates,
   extractCleanSpecificsForPack,
+  type MasterBrief,
   rankShortPostVariants,
+  resolveReplyTargetLengthRange,
   type ShortPostCheckContext,
   stripAtMentions,
 } from "../src/index.js";
@@ -433,5 +436,190 @@ describe("shortpost v6.1 deterministic checks", () => {
       12,
     );
     expect(ranked[0]?.variant).toBe(2);
+  });
+
+  it("resolves reply 3-bucket length ranges purely from MasterBrief signals without sourceText", () => {
+    const makeBrief = (overrides: Partial<MasterBrief> = {}): MasterBrief => ({
+      thesis: "sqlite handles small lookups fine",
+      targetAudience: "X readers",
+      keyEvidence: [],
+      stance: "blunt skepticism",
+      constraints: [],
+      concreteFacts: [],
+      primaryQuotes: [],
+      artifacts: [],
+      ...overrides,
+    });
+
+    const ultra = resolveReplyTargetLengthRange(makeBrief());
+    expect(ultra.bucket).toBe("ultra_short");
+    expect(ultra.range).toEqual({ min: 5, target: 8, max: 12 });
+
+    const punchy = resolveReplyTargetLengthRange(
+      makeBrief({
+        thesis:
+          "The proposed pricing structure still punishes small weekend hobby teams who barely hit ten requests a day",
+        keyEvidence: ["free tier drops from 10k to 500 calls after March"],
+        concreteFacts: ["10k", "500", "March", "Hobby"],
+        replyMove: "dry pushback",
+        replyTone: "blunt",
+      }),
+    );
+    expect(punchy.bucket).toBe("ultra_short");
+
+    const regular = resolveReplyTargetLengthRange(
+      makeBrief({
+        thesis:
+          "Running sqlite locally works well until multiple worker processes contend on write locks during nightly batch imports",
+        keyEvidence: [
+          "WAL mode reduces reader stalls under moderate concurrency",
+          "heavy bulk writes still serialize behind one writer lock",
+        ],
+        concreteFacts: ["WAL", "SQLite"],
+      }),
+    );
+    expect(regular.bucket).toBe("regular");
+    expect(regular.range).toEqual({ min: 8, target: 13, max: 22 });
+
+    const expanded = resolveReplyTargetLengthRange(
+      makeBrief({
+        thesis:
+          "Switching the telemetry queue from Kafka to Postgres took three migrations and exposed subtle consumer offset bugs",
+        keyEvidence: [
+          "batch consumers stalled whenever vacuum ran on the hot partition",
+          "adding SKIP LOCKED removed lock contention across 16 workers",
+          "tail latency dropped from 420ms to 38ms after partitioning by day",
+        ],
+        concreteFacts: ["Kafka", "Postgres", "SKIP LOCKED", "420ms", "38ms"],
+      }),
+    );
+    expect(expanded.bucket).toBe("expanded");
+    expect(expanded.range).toEqual({ min: 12, target: 20, max: 28 });
+  });
+
+  it("ranks variants with range-aware distance before slop and target tie-breaking", () => {
+    const range = { min: 5, target: 8, max: 12 };
+    const ranked = rankShortPostVariants(
+      [
+        { variant: 1, criticStatus: "PASS" as const, violations: [], words: 8, slopScore: 18 },
+        { variant: 2, criticStatus: "PASS" as const, violations: [], words: 11, slopScore: 0 },
+        { variant: 3, criticStatus: "PASS" as const, violations: [], words: 16, slopScore: 0 },
+      ],
+      range,
+    );
+    // Variant 2 is inside [5, 12] with 0 slop, beating variant 1 (higher slop) and variant 3 (outside range)
+    expect(ranked.map((r) => r.variant)).toEqual([1, 2, 3]);
+  });
+
+  it("blends corpus surface rates in general_human mode while keeping lowercase_start exemplar-only and ignoring corpusRates in single_author", () => {
+    const corpusRates: CorpusSurfaceRates = {
+      emoji: 0.076,
+      emoji_opener: 0.02,
+      exclamation: 0.141,
+      hashtag: 0.01,
+      period_end: 0.35,
+      multi_paragraph: 0.099,
+      lowercase_start: 0.45,
+      n: 304,
+    };
+    const upperPlain = [
+      { text: "Dropped latency to 3ms" },
+      { text: "Float32 scan beat HNSW" },
+      { text: "Cut batch size to 32" },
+      { text: "No retries needed anymore" },
+    ];
+    const blended = computeSurfaceAllowances(upperPlain, "reply", "", {
+      synthesisMode: "general_human",
+      corpusRates,
+    });
+    expect(blended.emoji_max).toBe(1);
+    expect(blended.emoji_opener_allowed).toBe(false);
+    expect(blended.exclamation_max).toBe(1);
+    expect(blended.hashtags_max).toBe(0);
+    expect(blended.period_end_allowed).toBe(false);
+    expect(blended.multi_paragraph_allowed).toBe(false);
+    expect(blended.lowercase_start_preferred).toBe(false);
+    expect(blended.corpus_rates).toEqual(corpusRates);
+
+    const singleAuthor = computeSurfaceAllowances(upperPlain, "reply", "One paragraph", {
+      synthesisMode: "single_author",
+      corpusRates,
+    });
+    expect(singleAuthor.emoji_max).toBe(0);
+    expect(singleAuthor.exclamation_max).toBe(0);
+    expect(singleAuthor.multi_paragraph_allowed).toBe(false);
+    expect(singleAuthor.corpus_rates).toBeUndefined();
+  });
+
+  it("applies the 4 reply R3 deterministic rules only to general_human replies and leaves original/quote/single_author untouched", () => {
+    const allow = computeSurfaceAllowances(PLAIN_EXEMPLARS, "reply", "", {
+      synthesisMode: "general_human",
+    });
+    const replyCtx = makeCtx({
+      kind: "reply",
+      synthesisMode: "general_human",
+      source: "rough week shipping v2",
+      context: "Our v2.4.1 release broke on CUDA12 and Python3.11 overnight.",
+      maxWordsOverride: 40,
+      pack: {
+        source_specifics: ["v2.4.1", "CUDA12", "Python3.11"],
+        author_specifics: [],
+        specifics: ["v2.4.1", "CUDA12", "Python3.11"],
+        author_posts: [],
+        context_text: "Our v2.4.1 release broke on CUDA12 and Python3.11 overnight.",
+      },
+    });
+
+    const empathyRules = checkShortPost(
+      "That's rough, hang in there, it will get better soon",
+      allow,
+      replyCtx,
+    ).map((v) => v.rule);
+    expect(empathyRules).toContain("r3_reply_empathy_script");
+
+    const stockRules = checkShortPost(
+      "That's what wrappers are for, you can just wire a script",
+      allow,
+      replyCtx,
+    ).map((v) => v.rule);
+    expect(stockRules).toContain("r3_reply_stock_solution");
+
+    const blanketRules = checkShortPost(
+      "Every track still hits, absolute gem",
+      allow,
+      replyCtx,
+    ).map((v) => v.rule);
+    expect(blanketRules).toContain("r3_reply_blanket_enthusiasm");
+
+    const idReuseRules = checkShortPost(
+      "Hit the same v2.4.1 crash on CUDA12 and Python3.11",
+      allow,
+      replyCtx,
+    ).map((v) => v.rule);
+    expect(idReuseRules).toContain("r3_context_identifier_reuse");
+
+    // Original, quote, and single_author reply must NOT trigger these 4 rules
+    for (const [kind, synthesisMode] of [
+      ["original", "general_human"],
+      ["quote", "general_human"],
+      ["reply", "single_author"],
+    ] as const) {
+      const otherCtx = makeCtx({
+        kind,
+        synthesisMode,
+        context: replyCtx.context,
+        pack: replyCtx.pack,
+        maxWordsOverride: 40,
+      });
+      const rules = checkShortPost(
+        "That's rough, it will get better, that's what APIs are for, every track still hits on CUDA12 and Python3.11",
+        allow,
+        otherCtx,
+      ).map((v) => v.rule);
+      expect(rules).not.toContain("r3_reply_empathy_script");
+      expect(rules).not.toContain("r3_reply_stock_solution");
+      expect(rules).not.toContain("r3_reply_blanket_enthusiasm");
+      expect(rules).not.toContain("r3_context_identifier_reuse");
+    }
   });
 });

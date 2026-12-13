@@ -21,6 +21,17 @@ export const StyleSynthesisModeSchema = z.enum(["single_author", "general_human"
 export type LineupEvalMode = "same_author" | "general_human";
 export const LineupEvalModeSchema = z.enum(["same_author", "general_human"]);
 
+export interface CorpusSurfaceRates {
+  emoji: number;
+  emoji_opener: number;
+  exclamation: number;
+  hashtag: number;
+  period_end: number;
+  multi_paragraph: number;
+  lowercase_start: number;
+  n: number;
+}
+
 export interface SurfaceAllowances {
   emoji_max: number;
   emoji_opener_allowed: boolean;
@@ -29,6 +40,7 @@ export interface SurfaceAllowances {
   period_end_allowed?: boolean;
   multi_paragraph_allowed?: boolean;
   lowercase_start_preferred?: boolean;
+  corpus_rates?: CorpusSurfaceRates;
   exemplar_counts: {
     emoji: number;
     emoji_opener: number;
@@ -639,6 +651,7 @@ export interface RetrievalService {
     maxTokenBudget?: number;
     targetLength?: number;
     cohesiveStyle?: boolean;
+    shortPostKind?: ShortPostKind;
   }): Promise<RetrievedExemplar[]>;
 }
 
@@ -681,6 +694,9 @@ export interface MasterBrief {
   concreteFacts?: string[];
   primaryQuotes?: string[];
   artifacts?: string[];
+  replyMove?: string;
+  replyTrigger?: string;
+  replyTone?: string;
 }
 
 export const MasterBriefSchema = z.object({
@@ -692,6 +708,9 @@ export const MasterBriefSchema = z.object({
   concreteFacts: z.array(z.string()).default([]),
   primaryQuotes: z.array(z.string()).default([]),
   artifacts: z.array(z.string()).default([]),
+  replyMove: z.string().optional(),
+  replyTrigger: z.string().optional(),
+  replyTone: z.string().optional(),
 });
 
 export interface AngleOption {

@@ -40,6 +40,7 @@ import {
   type ReplyDraftResponse,
   type RetrievedExemplar,
   resolveEffectiveRoles,
+  resolveReplyTargetLengthRange,
   restoreProtectedZones,
   type SessionRespondRequest,
   type ShortPostEvalReport,
@@ -2643,7 +2644,11 @@ export class RealTalkEngine {
       artifacts: [],
     };
 
-    const replyLengthRange = { min: 15, target: 30, max: 45 };
+    const replyLengthRange =
+      profile.synthesisMode === "general_human"
+        ? resolveReplyTargetLengthRange(brief).range
+        : { min: 15, target: 30, max: 45 };
+    brief.constraints[0] = `Target ${replyLengthRange.min}-${replyLengthRange.max} words (~<=280 weighted chars) for a tight X reply.`;
     const exemplars = await retrieval.search({
       styleId: req.styleId,
       query: `${req.sourcePost.slice(0, 300)} ${req.angleHint ?? ""}`,
@@ -2653,6 +2658,7 @@ export class RealTalkEngine {
       maxTokenBudget: 2000,
       targetLength: replyLengthRange.target,
       cohesiveStyle: profile.synthesisMode === "general_human",
+      shortPostKind: "reply",
     });
 
     if (lang === "en" && resolveRegisterContext(profile, "x").register !== "formal_doc") {
