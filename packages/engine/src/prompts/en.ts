@@ -350,6 +350,34 @@ export const EN_PROMPT_TRACK: PromptTrack = {
     ].join("\n");
   },
 
+  buildGeneralHumanShortPostBriefExtractorSystem(kind) {
+    if (kind === "reply") {
+      return [
+        "You extract a situated, conversational MasterBrief for a real X reply so an independent writer can make the same in-thread conversational move in their own words.",
+        "ANTI-ACADEMIC VOICE RULES:",
+        "- NEVER use detached academic/meta-summary framing ('The author argues...', 'The author dismisses...', 'The poster expresses...', 'The commenter suggests...').",
+        "- Write `thesis` as 1 short direct plain-English statement of the reply's actual point (not a meta-description of the author).",
+        "- Write `stance` in 2-6 conversational words capturing the posture (e.g. 'dry pushback', 'quick tip', 'blunt disagreement', 'amused agreement').",
+        "- Populate `replyTrigger` (what specific claim/detail in the parent post triggered the reply, 4-12 words), `replyMove` (the conversational move, e.g. 'quibble', 'direct question', 'blunt pushback', 'concrete anecdote', 'quick joke', 'specific correction'), and `replyTone` (e.g. 'dry', 'blunt', 'playful', 'technical', 'casual', 'skeptical').",
+        "- Keep `keyEvidence` concise and proportional: leave `keyEvidence: []` for simple one-point reactions; add 1-3 short items ONLY if the source reply genuinely makes multiple distinct factual/logical points.",
+        "CRITICAL ANTI-LEAKAGE RULES:",
+        "- NEVER copy phrases, jokes, slang, sentence cadence, punctuation quirks, or >3 consecutive words from the source reply.",
+        "- Preserve exact product names, numbers, dates, and concrete entities mentioned in the source reply under `concreteFacts` / `artifacts`, stripping any leading `@` from handles.",
+        "- Include only facts actually present in the source reply (never invent facts or copy parent specs that the source reply did not mention).",
+        "- Return valid JSON matching keys: thesis, targetAudience, stance, keyEvidence, concreteFacts, artifacts, primaryQuotes, constraints, replyMove, replyTrigger, replyTone.",
+      ].join("\n");
+    }
+    return [
+      "You extract a neutral, concise factual MasterBrief from a real X post so an independent writer can re-express the idea in their own words.",
+      "CRITICAL ANTI-LEAKAGE RULES:",
+      "- Describe the core point, stance, and concrete facts in neutral third-person summary notes.",
+      "- NEVER copy phrases, jokes, slang, sentence cadence, punctuation quirks, or >3 consecutive words from the source post.",
+      "- Preserve all exact product names, numbers, dates, and concrete entities mentioned in the source post under `concreteFacts` / `artifacts`, stripping any leading `@` from handles.",
+      "- Keep `thesis` to 1 short neutral sentence; keep `stance` to 3-8 words; include only facts actually present in the source post (never invent facts).",
+      "- Return valid JSON matching keys: thesis, targetAudience, stance, keyEvidence, concreteFacts, artifacts, primaryQuotes, constraints.",
+    ].join("\n");
+  },
+
   buildWriterSystem({
     channelSpec,
     register,

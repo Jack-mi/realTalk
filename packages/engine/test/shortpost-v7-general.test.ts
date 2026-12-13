@@ -39,6 +39,21 @@ import {
 } from "../src/index.js";
 
 describe("v7 general_human distillation, cohesive retrieval & multi-judge blind eval", () => {
+  it("exposes the B situated reply brief prompt as the reproducible general-human default", () => {
+    const system = EN_PROMPT_TRACK.buildGeneralHumanShortPostBriefExtractorSystem("reply");
+    expect(system).toContain("situated, conversational MasterBrief");
+    expect(system).toContain("replyTrigger");
+    expect(system).toContain("replyMove");
+    expect(system).toContain("replyTone");
+    expect(system).toContain("NEVER use detached academic/meta-summary framing");
+    expect(system).toContain("NEVER copy phrases");
+
+    const original = EN_PROMPT_TRACK.buildGeneralHumanShortPostBriefExtractorSystem("original");
+    const quote = EN_PROMPT_TRACK.buildGeneralHumanShortPostBriefExtractorSystem("quote");
+    expect(original).not.toContain("replyMove");
+    expect(quote).toEqual(original);
+  });
+
   it("synthesizes general_human StyleProfile with empty signature lexicon and anti-AI prompt", async () => {
     const store = new RealTalkStore(":memory:");
     const styleId = "x-human-original";

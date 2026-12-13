@@ -46,6 +46,7 @@ export interface PromptTrack {
   }): string;
 
   buildBriefExtractorSystem(ctx?: PromptRegisterContext): string;
+  buildGeneralHumanShortPostBriefExtractorSystem(kind: ShortPostKind): string;
 
   buildWriterSystem(params: { channelSpec: ChannelSpec } & PromptRegisterContext): string;
   buildWriterLengthInstruction(params: {

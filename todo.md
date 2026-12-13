@@ -148,3 +148,4 @@ v6.2 代码在 worktree `~/Projects/realTalk-v6.2` 的 `v6.2` 分支，**未合 
 - 安全指标：4-gram 重合均值 0.0131，高重合与 `@`-mention 均为 0，anti-slop 与终检违规均为 0。构建、类型检查与 109 个测试通过，离线 dry-run 无泄漏或重复规则。
 - 注意：该 reply-only lineup 的真人校准抓出率为 0/60，低于目标区间；且最严裁判 GPT 仍低于 60%。因此这是当前 reply 最佳 Dev 版本，不等同于全部泛化门禁已通过。
 - 证据：`~/realtalk-corpus/v7_runs/dev/v7_r3c_reply_compact/{report.json,report.md,trials.jsonl,drafts.jsonl}`。
+- **Reply R3 B（situated brief）已定为当前最佳版本并同步**：30/30 生成、420/420 四裁判评测完整，宏平均 foolScore **69.16%**（A 66.67%），GPT 54.44%、Kimi 70.00%、Hydrogen 71.11%、GLM 81.11%，3/4 裁判达到 65%。Situated reply brief prompt 已收进 `EN_PROMPT_TRACK.buildGeneralHumanShortPostBriefExtractorSystem("reply")`，实验 runner 复用该真源；original/quote 仍使用中性 brief。证据：`~/realtalk-corpus/v7_runs/dev/v7_r3b_reply_situated/{report.json,report.md,drafts.jsonl,trials.jsonl}`。

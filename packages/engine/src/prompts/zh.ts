@@ -90,6 +90,10 @@ export const ZH_PROMPT_TRACK: PromptTrack = {
     ].join("\n");
   },
 
+  buildGeneralHumanShortPostBriefExtractorSystem() {
+    throw new Error("General-human short-post brief extraction currently supports English X only.");
+  },
+
   buildWriterSystem({ channelSpec, register, perspective, allowedSelfReferences }) {
     if (register === "formal_doc") {
       const selfRefGuide =

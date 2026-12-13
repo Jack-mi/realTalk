@@ -47,6 +47,27 @@ v7 distills general human writing patterns for English X `original`, `quote`, an
 
 Both Dev arms finished `1260/1260` trials with four valid judges from four families, `315/315` per judge and zero errors. Evidence: `~/realtalk-corpus/v7_runs/final_report_dev_complete.md`, `dev/v7_r1_catpaw_full/report.json`, `dev/baseline_catpaw/report.json`.
 
+## Reply R3 B: compact situated generation
+
+The promoted reply candidate combines the compact length policy with situated reply briefs. `EN_PROMPT_TRACK.buildGeneralHumanShortPostBriefExtractorSystem("reply")` is the single source for the B extractor prompt: it captures `replyMove`, `replyTrigger`, and `replyTone` without copying source phrasing or introducing academic meta-summary framing. Original and quote briefs keep their neutral extraction prompt.
+
+Reproduce the Dev briefs and generation from the repository build:
+
+```bash
+cd /Users/miller/Projects/realTalk && pnpm build
+node ~/realtalk-corpus/v7_runs/scripts/02_extract_briefs.mjs \
+  --split dev --kind reply --reply-brief-style situated \
+  --concurrency 32 --concurrency-levels 32,24,16,12,8,4
+node ~/realtalk-corpus/v7_runs/scripts/03_generate_and_eval.mjs \
+  --split dev --arm v7_r3b_reply_situated --kind reply --skip-eval \
+  --briefs ~/realtalk-corpus/v7_runs/briefs/dev_reply_briefs_situated.jsonl \
+  --concurrency 32 --gen-concurrency-levels 32,24,16,12,8,4
+```
+
+The completed B run generated 30/30 replies and completed 420/420 four-judge trials. Macro foolScore was **69.16%**, versus **66.67%** for compact A and **60.56%** for R2: GPT 54.44%, Kimi 70.00%, Hydrogen 71.11%, GLM 81.11%. Three of four judges passed 65%; the strictest-judge 60% gate did not pass. The reply-only sanity control caught 1/60 human-slotted trials, below the target calibration interval, so these absolute scores need that caveat.
+
+Evidence: `~/realtalk-corpus/v7_runs/dev/v7_r3b_reply_situated/{report.json,report.md,drafts.jsonl,trials.jsonl}`.
+
 | Judge (family) | v7 foolScore | Undistilled baseline | original | quote | reply |
 | --- | --- | --- | --- | --- | --- |
 | gpt (openai) | 44.4% | 13.7% | 44.4% | 44.4% | 44.4% |
