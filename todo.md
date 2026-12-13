@@ -4,7 +4,7 @@
 > 项目历史文档在 `docs/`（架构 `00–10`、`distill-mvp-*.md`、`update-plan.md`）；其中 `docs/distill-mvp-handoff.md` 是 2026-12-06 的**已归档历史快照**，不要按它操作。
 > **完整的任务背景、硬性规定、环境、结果历史、风险、下一步、协作习惯、记忆和给新 bot 的第一条消息都在 [`HANDOFF.md`](./HANDOFF.md)。新 bot 先读它。**
 
-## 当前状态：V7_R0_COMPLETE / CATPAW_QUOTA_STOPPED（2026-12-12：R0 全量完成，CatPaw 仍待用户确认额度恢复）
+## 当前状态：V7_R2_COMPLETE（2026-12-13：R2 全量完成并冻结；Dev 门禁仍未过，reply 0/4 是唯一阻塞项）
 
 - 工作分支：`v7-general-human`，底座 `v6.1-merge @ 08cc6b0`；不合入 `v6.2` 单帖补丁。
 - Phase 1 已完成：`~/realtalk-corpus/v7_corpus/` 共 1,968 条，original/quote/reply 分别 1,011/450/507；作者与上下文隔离断言通过，Locked Blind Test 未读取单帖。
@@ -128,3 +128,14 @@ v6.2 代码在 worktree `~/Projects/realTalk-v6.2` 的 `v6.2` 分支，**未合 
 - 主 judge（`run_sample/status.json` 停在 200/900，旧草稿）：保持停止。
 - keepawake 遗留物（ARI-6）：未经同意不要删。
 - Mac 电源：已按授权设 `pmset -c sleep 0`（接电源不睡眠）。
+
+## 2026-12-13 R2 收尾结果（Dev 第 1 轮迭代，4 家族裁判）
+
+- **生成**：`dev/v7_r2_catpaw` 90/90（original/quote/reply 各 30），writer + critic 全部 `catpaw-cli/gemini-4-neon`（high），无回落。分两轮：第一轮阶梯 32→24→18→12→6 出 41/55，14 条因上游限流（"请求过于频繁"）失败；第二轮阶梯 12→8→6→4 补齐，0 报错。臂指纹全程为 `v7-general-human` @ `743e8ea`。
+- **评测 COMPLETE**：1260/1260 trials，4/4 裁判，4 个独立家族，固定 R1 lineups，配对 `dev/baseline_catpaw/trials.jsonl`。Kimi 走了三轮补齐（Friday Kimi 大量 429/502，最后一轮只走 CatPaw），全程仍只算一个 Moonshot 家族票。
+- **R2 指标**：macro foolScore **70.74%**（R1 60.37%）；最严裁判 gpt **55.93%**（R1 44.44%）；多数投票 foolScore **80.37%**（R1 67.78%）。分类别宏平均：original **80.0%**（R1 64.4%）、quote **71.7%**（R1 60.6%）、reply **60.6%**（R1 56.1%）。foolScore ≥0.65 的裁判数：**original 4/4、quote 3/4、reply 0/4 → Dev 门禁仍未通过，reply 是唯一阻塞项**。
+- **安全与校准**：4-gram 重合均值 0.0197（<0.08）、高重合 0 条、`@`-mention 0、anti-slop 0%、终检 0%；真人放进 AI 槽校准被抓率 13.89%（12%–28% 内）；四个裁判相对未蒸馏 baseline 的 McNemar p 均为 0。
+- **合并配对判定**（`dev/v7_r2_catpaw/pooled_decision.md`，1260 条配对 + 90 base 的 cluster bootstrap）：总体被抓率 39.6% → 29.3%（**10.4pp**，cluster p < 0.0001，CI [6.3, 14.4]）；original **improved**（15.6pp）、quote **improved**（11.1pp，cluster p 0.0100）、reply **no measurable change**（4.4pp，cluster p 0.1040）。注意：之前 35 条 Friday 诊断里 quote 是"零变化"，全量 90 base 下 quote 实际有可测量的改善。
+- **已知臂内差异**：前 35 条 R2 草稿早于 2026-12-12 18:12 的确定性检查器校准，后 55 条在校准后的检查器下生成（此前已记录）。
+- **R2 已冻结**。R3 的两个前置条件（A.8 第 1、2 步）已满足：R2 Dev 报告 COMPLETE 且 reply 仍未修好 → 下一步是 `v7-r3` 分支上的 R3 臂（最后一轮允许的迭代），成本约 $32.06 CatPaw。
+- 证据文件：`~/realtalk-corpus/v7_runs/dev/v7_r2_catpaw/{report.json,summary.md,pooled_decision.md,trials.jsonl,lineups.json,drafts.jsonl}`；日志 `logs/r2_gen_20261213.log`、`logs/r2_gen_pass2_20261213.log`、`logs/r2_eval_20261213.log`、`logs/r2_eval_fill_20261213.log`、`logs/r2_eval_fill2_20261213.log`、`logs/r2_eval_fill3_20261213.log`。
