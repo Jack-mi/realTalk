@@ -83,6 +83,30 @@ Use `rt` via shell with `--json` whenever the user asks you to write, rewrite, c
    rt ui --port 4173   # strictly 127.0.0.1 loopback editorial dashboard
    ```
 
+## X Post URL Draft API (`x-reply-ext/sidecar`)
+
+When the user hands you an **X/Twitter URL** and asks to draft a `reply` or `quote`, call the unified X Draft API exposed by `x-reply-ext/sidecar` (powered by the synced `realTalk` v7 + R3 B runtime and portable `agy` CLI defaulting to `gemini-4-neon` @ `high` effort):
+
+```bash
+# Via HTTP API (works against local http://127.0.0.1:8787 or cloud X_REPLY_API_URL)
+curl -sS -X POST "${X_REPLY_API_URL:-http://127.0.0.1:8787}/api/draft" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${X_REPLY_API_KEY}" \
+  -d '{
+    "kind": "quote",
+    "postUrl": "https://x.com/<user>/status/<id>",
+    "pipelineMode": "full",
+    "model": "neon",
+    "effort": "high",
+    "stream": false
+  }'
+
+# Or via the CLI wrapper inside x-reply-ext
+pnpm --dir /path/to/x-reply-ext draft --url "https://x.com/<user>/status/<id>" --kind reply --json
+```
+
+Optional overrides: `model` (`neon` | `hydrogen` | `helium`), `effort` (`low` | `medium` | `high` | `xhigh`), `pipelineMode` (`full` | `oneshot`), `sourceText` (angle hint). To inspect the fetched post without generating drafts, call `GET /api/x/resolve?url=<encoded>`.
+
 ## Guardrails
 
 - Never fabricate metrics, benchmark numbers, or version numbers when answering `target: "agent"` questions.
